@@ -605,7 +605,8 @@ The ambiguity diagnostics define `0.20 <= pion_score <= 0.80` as the uncertain
 region and write one multipage PDF. Its pages compare charged-only, pi0-only,
 mixed-pion, and no-pion score distributions; pion multiplicity; leading-pion
 kinetic energy; muon-pion opening angle; tank-cluster total PE; occupied
-tank-cluster image bins; and the joint kinetic-energy/opening-angle plane. The
+tank-cluster image bins; full-event and tank-cluster PE-weighted timing means
+and timing spreads; and the joint kinetic-energy/opening-angle plane. The
 companion binned CSV records the statistics behind each curve, while the event
 CSV identifies the exact source file, tree entry, and leading-pion PDG for
 every uncertain event.
@@ -614,7 +615,9 @@ One multipage PDF contains up to 20 unique held-out truth-pion events for visual
 validation. It samples charged pions, the highest-scoring pions, events nearest
 the configured decision threshold, the lowest-scoring pions, and additional
 events when necessary to reach 20. Each event gets its own page with all four
-PMT image views, both Grad-CAM views, and a dedicated information box. The box
+PE image views, all four matching `hitT` image views, both Grad-CAM views, and
+a dedicated information box. The four timing panels share one color scale so
+their `log1p` PE-weighted mean relative times can be compared directly. The box
 keeps the filename, entry, score, truth counts, opening angle, kinetic energies,
 MRD multiplicity, and every retained MRD track readable without clipping. If
 the test set contains fewer than 20 truth-pion events, all available events are

@@ -1920,6 +1920,52 @@ def _detector_channel_observables(
     return totals, occupied
 
 
+def _detector_timing_observables(
+    detector_images: np.ndarray,
+    charge_channel: int,
+    time_channel: int,
+    batch_size: int = 512,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Recover event PE-weighted timing mean/spread from detector images."""
+    means = np.full(len(detector_images), np.nan, dtype=np.float64)
+    standard_deviations = np.full(len(detector_images), np.nan, dtype=np.float64)
+    for start in range(0, len(detector_images), batch_size):
+        stop = min(start + batch_size, len(detector_images))
+        charge = np.expm1(
+            detector_images[start:stop, :, :, charge_channel].astype(np.float32)
+        )
+        relative_time = np.expm1(
+            detector_images[start:stop, :, :, time_channel].astype(np.float32)
+        )
+        valid = (
+            np.isfinite(charge)
+            & (charge > 0.0)
+            & np.isfinite(relative_time)
+            & (relative_time >= 0.0)
+        )
+        weights = np.where(valid, charge, 0.0)
+        values = np.where(valid, relative_time, 0.0)
+        total_weight = np.sum(weights, axis=(1, 2), dtype=np.float64)
+        weighted_sum = np.sum(weights * values, axis=(1, 2), dtype=np.float64)
+        batch_means = np.divide(
+            weighted_sum,
+            total_weight,
+            out=np.full(stop - start, np.nan, dtype=np.float64),
+            where=total_weight > 0.0,
+        )
+        weighted_second_moment = np.divide(
+            np.sum(weights * values * values, axis=(1, 2), dtype=np.float64),
+            total_weight,
+            out=np.full(stop - start, np.nan, dtype=np.float64),
+            where=total_weight > 0.0,
+        )
+        means[start:stop] = batch_means
+        standard_deviations[start:stop] = np.sqrt(
+            np.maximum(weighted_second_moment - batch_means * batch_means, 0.0)
+        )
+    return means, standard_deviations
+
+
 def _quantile_edges(values: np.ndarray, mask: np.ndarray, bins: int = 8) -> np.ndarray:
     """Return stable equal-population bin edges for a diagnostic variable."""
     finite_values = np.asarray(values, dtype=np.float64)[
@@ -2170,6 +2216,12 @@ def plot_ambiguity_diagnostics(
     tank_total_pe, tank_occupied_bins = _detector_channel_observables(
         detector_images_test, 1
     )
+    full_time_mean, full_time_std = _detector_timing_observables(
+        detector_images_test, 0, 4
+    )
+    tank_time_mean, tank_time_std = _detector_timing_observables(
+        detector_images_test, 1, 5
+    )
 
     variable_specs = [
         (
@@ -2198,6 +2250,34 @@ def plot_ambiguity_diagnostics(
             "Tank-cluster image occupancy",
             "Occupied tank-cluster detector-image bins",
             tank_occupied_bins,
+            np.ones(len(y_test), dtype=bool),
+        ),
+        (
+            "full_event_pe_weighted_mean_relative_hit_time",
+            "Full-event hit timing",
+            "Full-event PE-weighted mean relative hit time",
+            full_time_mean,
+            np.ones(len(y_test), dtype=bool),
+        ),
+        (
+            "tankcluster_pe_weighted_mean_relative_hit_time",
+            "Tank-cluster hit timing",
+            "Tank-cluster PE-weighted mean relative hit time",
+            tank_time_mean,
+            np.ones(len(y_test), dtype=bool),
+        ),
+        (
+            "full_event_pe_weighted_relative_hit_time_std",
+            "Full-event timing spread",
+            "Full-event PE-weighted relative hit-time standard deviation",
+            full_time_std,
+            np.ones(len(y_test), dtype=bool),
+        ),
+        (
+            "tankcluster_pe_weighted_relative_hit_time_std",
+            "Tank-cluster timing spread",
+            "Tank-cluster PE-weighted relative hit-time standard deviation",
+            tank_time_std,
             np.ones(len(y_test), dtype=bool),
         ),
     ]
@@ -2265,6 +2345,10 @@ def plot_ambiguity_diagnostics(
                 "truth_leading_pion_muon_opening_angle_deg",
                 "tankcluster_total_pe",
                 "tankcluster_occupied_detector_bins",
+                "full_event_pe_weighted_mean_relative_hit_time",
+                "tankcluster_pe_weighted_mean_relative_hit_time",
+                "full_event_pe_weighted_relative_hit_time_std",
+                "tankcluster_pe_weighted_relative_hit_time_std",
             ]
         )
         for event_index in ambiguous_indices:
@@ -2282,6 +2366,10 @@ def plot_ambiguity_diagnostics(
                     float(truth_muon_pion_angles[event_index]),
                     float(tank_total_pe[event_index]),
                     int(tank_occupied_bins[event_index]),
+                    float(full_time_mean[event_index]),
+                    float(tank_time_mean[event_index]),
+                    float(full_time_std[event_index]),
+                    float(tank_time_std[event_index]),
                 ]
             )
 
@@ -2880,12 +2968,6 @@ def plot_pion_example_pages(
                 ("Additional representative pion example", additional_indices)
             )
 
-    raw_column_titles = [
-        "Angular full hitPE",
-        "Angular tank-cluster hitPE",
-        "Unfolded full hitPE",
-        "Unfolded tank-cluster hitPE",
-    ]
     pdf_path = output.with_suffix(".pion_examples.pdf")
     example_number = 0
     with PdfPages(
@@ -2893,7 +2975,8 @@ def plot_pion_example_pages(
         metadata={
             "Title": "ANNIE held-out truth-pion examples",
             "Subject": (
-                "Readable event information plus PMT images and Grad-CAM maps"
+                "Readable event information plus PMT charge, timing, and "
+                "Grad-CAM maps"
             ),
         },
     ) as pdf:
@@ -2925,39 +3008,100 @@ def plot_pion_example_pages(
                 example_number += 1
                 angular = angular_batch[row_index][:, 1:-1, :]
                 detector = detector_batch[row_index]
-                fig = plt.figure(figsize=(17, 9.5))
+                fig = plt.figure(figsize=(18, 12))
                 grid = fig.add_gridspec(
-                    2,
-                    6,
-                    height_ratios=(1.45, 4.5),
+                    3,
+                    5,
+                    height_ratios=(1.25, 3.2, 3.2),
                     left=0.035,
-                    right=0.985,
-                    bottom=0.07,
-                    top=0.91,
-                    hspace=0.20,
-                    wspace=0.28,
+                    right=0.925,
+                    bottom=0.055,
+                    top=0.925,
+                    hspace=0.30,
+                    wspace=0.24,
                 )
                 info_axis = fig.add_subplot(grid[0, :])
                 info_axis.axis("off")
-                panel_axes = [fig.add_subplot(grid[1, column]) for column in range(6)]
-
-                panels = [
-                    (angular[:, :, 0], "auto"),
-                    (angular[:, :, 1], "auto"),
-                    (detector[:, :, 0], "equal"),
-                    (detector[:, :, 1], "equal"),
+                angular_axes = [
+                    fig.add_subplot(grid[1, column]) for column in range(5)
                 ]
-                for axis, (panel, aspect), title in zip(
-                    panel_axes[:4], panels, raw_column_titles
+                detector_axes = [
+                    fig.add_subplot(grid[2, column]) for column in range(5)
+                ]
+
+                angular_axes[0].imshow(
+                    angular[:, :, 0], origin="lower", aspect="auto", cmap="magma"
+                )
+                angular_axes[0].set_title("Angular full hitPE", fontsize=9)
+                angular_axes[1].imshow(
+                    angular[:, :, 1], origin="lower", aspect="auto", cmap="magma"
+                )
+                angular_axes[1].set_title(
+                    "Angular tank-cluster hitPE", fontsize=9
+                )
+
+                detector_axes[0].imshow(
+                    detector[:, :, 0], origin="lower", aspect="equal", cmap="magma"
+                )
+                detector_axes[0].set_title("Unfolded full hitPE", fontsize=9)
+                detector_axes[1].imshow(
+                    detector[:, :, 1], origin="lower", aspect="equal", cmap="magma"
+                )
+                detector_axes[1].set_title(
+                    "Unfolded tank-cluster hitPE", fontsize=9
+                )
+
+                timing_maps = [
+                    angular[:, :, 4],
+                    angular[:, :, 5],
+                    detector[:, :, 4],
+                    detector[:, :, 5],
+                ]
+                finite_timing_maxima = [
+                    float(np.nanmax(values))
+                    for values in timing_maps
+                    if np.any(np.isfinite(values))
+                ]
+                timing_vmax = max(finite_timing_maxima, default=1.0)
+                timing_vmax = max(timing_vmax, 1e-6)
+                timing_axes = [
+                    angular_axes[2],
+                    angular_axes[3],
+                    detector_axes[2],
+                    detector_axes[3],
+                ]
+                timing_aspects = ["auto", "auto", "equal", "equal"]
+                timing_titles = [
+                    "Angular full hitT\n(log1p PE-weighted mean)",
+                    "Angular tank-cluster hitT\n(log1p PE-weighted mean)",
+                    "Unfolded full hitT\n(log1p PE-weighted mean)",
+                    "Unfolded tank-cluster hitT\n(log1p PE-weighted mean)",
+                ]
+                timing_artist = None
+                for axis, values, aspect, title in zip(
+                    timing_axes, timing_maps, timing_aspects, timing_titles
                 ):
-                    axis.imshow(panel, origin="lower", aspect=aspect, cmap="magma")
-                    axis.set_title(title, fontsize=9)
+                    timing_artist = axis.imshow(
+                        values,
+                        origin="lower",
+                        aspect=aspect,
+                        cmap="cividis",
+                        vmin=0.0,
+                        vmax=timing_vmax,
+                    )
+                    axis.set_title(title, fontsize=8.5)
+                colorbar_axis = fig.add_axes([0.945, 0.12, 0.012, 0.51])
+                fig.colorbar(
+                    timing_artist,
+                    cax=colorbar_axis,
+                    label="log1p(PE-weighted mean relative hit time)",
+                )
 
                 angular_heat = angular_heatmaps[row_index][:, 1:-1]
-                panel_axes[4].imshow(
+                angular_axes[4].imshow(
                     angular[:, :, 0], origin="lower", aspect="auto", cmap="gray"
                 )
-                panel_axes[4].imshow(
+                angular_axes[4].imshow(
                     angular_heat,
                     origin="lower",
                     aspect="auto",
@@ -2966,14 +3110,14 @@ def plot_pion_example_pages(
                     vmin=0.0,
                     vmax=1.0,
                 )
-                panel_axes[4].set_title(
+                angular_axes[4].set_title(
                     "Angular Grad-CAM\n(red = strongest influence)", fontsize=9
                 )
 
-                panel_axes[5].imshow(
+                detector_axes[4].imshow(
                     detector[:, :, 0], origin="lower", aspect="equal", cmap="gray"
                 )
-                panel_axes[5].imshow(
+                detector_axes[4].imshow(
                     detector_heatmaps[row_index],
                     origin="lower",
                     aspect="equal",
@@ -2982,7 +3126,7 @@ def plot_pion_example_pages(
                     vmin=0.0,
                     vmax=1.0,
                 )
-                panel_axes[5].set_title(
+                detector_axes[4].set_title(
                     "Unfolded Grad-CAM\n(red = strongest influence)", fontsize=9
                 )
 
