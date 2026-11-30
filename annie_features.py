@@ -88,13 +88,14 @@ NU_MU_CC_SELECTION_EXPRESSION = "sel_nu_mu_cc == true"
 
 PION_ID_CUT_BRANCHES = [
     "sel_CCInclusive_reco",
+    "match_found",
     "ccinc_cnn_fv_score_valid",
     "ccinc_cnn_fv_score",
 ]
 
 PION_ID_SELECTION_EXPRESSION = (
-    "sel_CCInclusive_reco && ccinc_cnn_fv_score_valid && "
-    "ccinc_cnn_fv_score > 0.65"
+    "sel_CCInclusive_reco && match_found && "
+    "ccinc_cnn_fv_score_valid && ccinc_cnn_fv_score > 0.65"
 )
 
 TANKCLUSTER_ALIASES = [
@@ -314,12 +315,15 @@ def build_pion_id_selection(arrays) -> np.ndarray:
         return values
 
     sel_ccinclusive = scalar_values("sel_CCInclusive_reco")
+    match_found = scalar_values("match_found")
     fv_score_valid = scalar_values("ccinc_cnn_fv_score_valid")
     fv_score = scalar_values("ccinc_cnn_fv_score")
 
     return (
         np.isfinite(sel_ccinclusive)
         & (sel_ccinclusive == 1)
+        & np.isfinite(match_found)
+        & (match_found == 1)
         & np.isfinite(fv_score_valid)
         & (fv_score_valid == 1)
         & np.isfinite(fv_score)
