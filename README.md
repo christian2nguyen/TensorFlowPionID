@@ -310,7 +310,6 @@ lists every failing filename and its specific missing-branch or layout problem.
 | Tank-cluster timing image | `hitT_tankcluster_zeroed_mintime` | Per-event vector aligned hit by hit with tank-cluster PE/ID |
 | Image direction | `simpleRecoVtxX`, `simpleRecoVtxY`, `simpleRecoVtxZ` | Event scalars |
 | Pion preselection scalars | `sel_CCInclusive_reco`, `ccinc_cnn_fv_score_valid`, `ccinc_cnn_fv_score` | Event scalars |
-| Pion preselection MRD status | `MRDSide`, `MRDStop`, `MRDThrough` | Non-empty per-event vectors; element 0 is tested |
 | MRD multiplicity | `numMRDTracks` | Event scalar |
 | MRD track starts | `MRDTrackStartX`, `MRDTrackStartY`, `MRDTrackStartZ` | Per-event vectors; all three lengths must agree with `numMRDTracks` |
 | MRD track properties | `MRDEnergyLoss`, `MRDTrackLength`, `MRDTrackAngle` | Per-track vectors or event scalars |
@@ -633,14 +632,8 @@ By default, Model C applies this pion-ID event preselection:
 
 ```text
 sel_CCInclusive_reco
-&& Length$(MRDSide) > 0
-&& Length$(MRDStop) > 0
-&& Length$(MRDThrough) > 0
-&& !MRDSide[0]
-&& MRDStop[0]
-&& !MRDThrough[0]
 && ccinc_cnn_fv_score_valid
-&& ccinc_cnn_fv_score > 0.85
+&& ccinc_cnn_fv_score > 0.65
 ```
 
 Use `--no-event-cuts` to disable this selection. The older spelling

@@ -630,7 +630,6 @@ def _ring_input_requirements(
         requested.extend(NU_MU_CC_CUT_BRANCHES)
     elif selection_mode == "pion_id":
         requested.extend(PION_ID_CUT_BRANCHES)
-        vector_branches.extend(["MRDSide", "MRDStop", "MRDThrough"])
     elif selection_mode == "fit_individual_pmt":
         requested.extend(FIT_INDIVIDUAL_PMT_CUT_BRANCHES)
     elif selection_mode == "legacy_bdt":
