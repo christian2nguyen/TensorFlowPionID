@@ -278,10 +278,13 @@ def _accumulate_channel(
     if raw_time is not None:
         if time_weighted_sums is None or time_weights is None:
             raise ValueError("Time accumulation arrays were not supplied")
-        time_valid = valid & np.isfinite(raw_time) & (raw_time >= 0.0)
+        valid_event_indices = event_indices[valid]
+        valid_pe = flat_pe[valid]
+        valid_time = raw_time[valid]
+        time_valid = np.isfinite(valid_time) & (valid_time >= 0.0)
         if np.any(time_valid):
             time_index = (
-                event_indices[time_valid],
+                valid_event_indices[time_valid],
                 y_bin[time_valid],
                 x_bin[time_valid],
                 np.full(time_valid.sum(), channel),
@@ -289,9 +292,9 @@ def _accumulate_channel(
             np.add.at(
                 time_weighted_sums,
                 time_index,
-                flat_pe[time_valid] * raw_time[time_valid],
+                valid_pe[time_valid] * valid_time[time_valid],
             )
-            np.add.at(time_weights, time_index, flat_pe[time_valid])
+            np.add.at(time_weights, time_index, valid_pe[time_valid])
     return aligned
 
 
