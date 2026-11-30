@@ -244,6 +244,16 @@ def main() -> None:
             include_normalized_pe_channels=bool(
                 metadata.get("include_normalized_pe_channels", False)
             ),
+            hittime_branch=(
+                metadata.get("hittime_branch")
+                if metadata.get("include_time_channels", False)
+                else None
+            ),
+            tankcluster_time_branch=(
+                metadata.get("tankcluster_time_branch")
+                if metadata.get("include_time_channels", False)
+                else None
+            ),
         ):
             n_mrd_tracks_truncated += int(chunk["n_mrd_tracks_truncated"])
             images = chunk["images"]

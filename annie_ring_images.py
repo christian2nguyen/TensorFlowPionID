@@ -196,10 +196,16 @@ def _accumulate_channel(
     response: Optional[PMTResponse] = None,
     entry_numbers: Optional[np.ndarray] = None,
     response_branch_kind: Optional[int] = None,
+    time_vectors=None,
+    time_weighted_sums: Optional[np.ndarray] = None,
+    time_weights: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     pe_counts = _numpy(ak.num(pe_vectors, axis=1), np.int64)
     id_counts = _numpy(ak.num(id_vectors, axis=1), np.int64)
     aligned = pe_counts == id_counts
+    if time_vectors is not None:
+        time_counts = _numpy(ak.num(time_vectors, axis=1), np.int64)
+        aligned &= pe_counts == time_counts
     if not np.any(aligned):
         return aligned
 
@@ -207,6 +213,11 @@ def _accumulate_channel(
     selected_ids = id_vectors[aligned]
     raw_pe = _numpy(ak.flatten(selected_pe))
     flat_ids = _numpy(ak.flatten(selected_ids), np.int64)
+    raw_time = (
+        _numpy(ak.flatten(time_vectors[aligned]))
+        if time_vectors is not None
+        else None
+    )
     if entry_numbers is None:
         entry_numbers = np.arange(len(pe_counts), dtype=np.int64)
     event_indices, flat_entries, hit_indices = _flattened_hit_provenance(
@@ -264,26 +275,55 @@ def _accumulate_channel(
         (event_indices[valid], y_bin, x_bin, np.full(valid.sum(), channel)),
         flat_pe[valid],
     )
+    if raw_time is not None:
+        if time_weighted_sums is None or time_weights is None:
+            raise ValueError("Time accumulation arrays were not supplied")
+        time_valid = valid & np.isfinite(raw_time) & (raw_time >= 0.0)
+        if np.any(time_valid):
+            time_index = (
+                event_indices[time_valid],
+                y_bin[time_valid],
+                x_bin[time_valid],
+                np.full(time_valid.sum(), channel),
+            )
+            np.add.at(
+                time_weighted_sums,
+                time_index,
+                flat_pe[time_valid] * raw_time[time_valid],
+            )
+            np.add.at(time_weights, time_index, flat_pe[time_valid])
     return aligned
 
 
 def _finalize_pe_channels(
-    images: np.ndarray, include_normalized_pe_channels: bool
+    images: np.ndarray,
+    include_normalized_pe_channels: bool,
+    time_weighted_sums: Optional[np.ndarray] = None,
+    time_weights: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Keep absolute log-PE and optionally append event-normalized PE channels."""
+    """Build absolute/normalized PE and charge-weighted relative-time channels."""
     absolute_channels = np.log1p(images)
-    if not include_normalized_pe_channels:
-        return absolute_channels
-    totals = np.sum(images, axis=(1, 2), keepdims=True, dtype=np.float64)
-    normalized_channels = np.divide(
-        images,
-        totals,
-        out=np.zeros_like(images, dtype=np.float32),
-        where=totals > 0.0,
-    )
-    return np.concatenate(
-        [absolute_channels, normalized_channels], axis=-1
-    ).astype(np.float32, copy=False)
+    output_channels = [absolute_channels]
+    if include_normalized_pe_channels:
+        totals = np.sum(images, axis=(1, 2), keepdims=True, dtype=np.float64)
+        normalized_channels = np.divide(
+            images,
+            totals,
+            out=np.zeros_like(images, dtype=np.float32),
+            where=totals > 0.0,
+        )
+        output_channels.append(normalized_channels)
+    if (time_weighted_sums is None) != (time_weights is None):
+        raise ValueError("Both time accumulation arrays must be supplied together")
+    if time_weighted_sums is not None:
+        mean_relative_time = np.divide(
+            time_weighted_sums,
+            time_weights,
+            out=np.zeros_like(time_weighted_sums, dtype=np.float32),
+            where=time_weights > 0.0,
+        )
+        output_channels.append(np.log1p(np.maximum(mean_relative_time, 0.0)))
+    return np.concatenate(output_channels, axis=-1).astype(np.float32, copy=False)
 
 
 def build_ring_images(
@@ -299,10 +339,21 @@ def build_ring_images(
     entry_numbers: Optional[np.ndarray] = None,
     tankcluster_only: bool = False,
     include_normalized_pe_channels: bool = False,
+    hittime_branch: Optional[str] = None,
+    tankcluster_time_branch: Optional[str] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     vertices = np.column_stack([_numpy(arrays[name]) for name in VERTEX_BRANCHES])
     channel_count = 1 if tankcluster_only else 2
     images = np.zeros((len(arrays), height, width, channel_count), dtype=np.float32)
+    include_time_channels = bool(hittime_branch or tankcluster_time_branch)
+    if include_time_channels and not tankcluster_time_branch:
+        raise ValueError("A tank-cluster time branch is required for time channels")
+    if include_time_channels and not tankcluster_only and not hittime_branch:
+        raise ValueError("A full-event time branch is required for time channels")
+    time_weighted_sums = (
+        np.zeros_like(images) if include_time_channels else None
+    )
+    time_weights = np.zeros_like(images) if include_time_channels else None
     if tankcluster_only:
         full_aligned = np.ones(len(arrays), dtype=bool)
         tank_output_channel = 0
@@ -317,6 +368,9 @@ def build_ring_images(
             None,
             response,
             entry_numbers,
+            time_vectors=arrays[hittime_branch] if include_time_channels else None,
+            time_weighted_sums=time_weighted_sums,
+            time_weights=time_weights,
         )
         tank_output_channel = 1
     tank_aligned = _accumulate_channel(
@@ -330,9 +384,19 @@ def build_ring_images(
         response,
         entry_numbers,
         response_branch_kind=1,
+        time_vectors=(
+            arrays[tankcluster_time_branch] if include_time_channels else None
+        ),
+        time_weighted_sums=time_weighted_sums,
+        time_weights=time_weights,
     )
     valid = full_aligned & tank_aligned & np.isfinite(vertices).all(axis=1)
-    images = _finalize_pe_channels(images, include_normalized_pe_channels)
+    images = _finalize_pe_channels(
+        images,
+        include_normalized_pe_channels,
+        time_weighted_sums,
+        time_weights,
+    )
     # Duplicate the periodic azimuth edge so the first convolution can see rings
     # crossing -pi/+pi as a connected pattern.
     images = np.pad(images, ((0, 0), (0, 0), (1, 1), (0, 0)), mode="wrap")
@@ -351,15 +415,26 @@ def _accumulate_unfolded_channel(
     response: Optional[PMTResponse] = None,
     entry_numbers: Optional[np.ndarray] = None,
     response_branch_kind: Optional[int] = None,
+    time_vectors=None,
+    time_weighted_sums: Optional[np.ndarray] = None,
+    time_weights: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     pe_counts = _numpy(ak.num(pe_vectors, axis=1), np.int64)
     id_counts = _numpy(ak.num(id_vectors, axis=1), np.int64)
     aligned = pe_counts == id_counts
+    if time_vectors is not None:
+        time_counts = _numpy(ak.num(time_vectors, axis=1), np.int64)
+        aligned &= pe_counts == time_counts
     if not np.any(aligned):
         return aligned
 
     raw_pe = _numpy(ak.flatten(pe_vectors[aligned]))
     flat_ids = _numpy(ak.flatten(id_vectors[aligned]), np.int64)
+    raw_time = (
+        _numpy(ak.flatten(time_vectors[aligned]))
+        if time_vectors is not None
+        else None
+    )
     if entry_numbers is None:
         entry_numbers = np.arange(len(pe_counts), dtype=np.int64)
     event_indices, flat_entries, hit_indices = _flattened_hit_provenance(
@@ -399,16 +474,30 @@ def _accumulate_unfolded_channel(
         ):
             valid &= flat_pe < maximum_pe
     if np.any(valid):
-        np.add.at(
-            images,
-            (
-                event_indices[valid],
-                hit_y[valid],
-                hit_x[valid],
-                np.full(valid.sum(), channel),
-            ),
-            flat_pe[valid],
+        charge_index = (
+            event_indices[valid],
+            hit_y[valid],
+            hit_x[valid],
+            np.full(valid.sum(), channel),
         )
+        np.add.at(images, charge_index, flat_pe[valid])
+    if raw_time is not None:
+        if time_weighted_sums is None or time_weights is None:
+            raise ValueError("Time accumulation arrays were not supplied")
+        time_valid = valid & np.isfinite(raw_time) & (raw_time >= 0.0)
+        if np.any(time_valid):
+            time_index = (
+                event_indices[time_valid],
+                hit_y[time_valid],
+                hit_x[time_valid],
+                np.full(time_valid.sum(), channel),
+            )
+            np.add.at(
+                time_weighted_sums,
+                time_index,
+                flat_pe[time_valid] * raw_time[time_valid],
+            )
+            np.add.at(time_weights, time_index, flat_pe[time_valid])
     return aligned
 
 
@@ -425,10 +514,21 @@ def build_unfolded_detector_images(
     entry_numbers: Optional[np.ndarray] = None,
     tankcluster_only: bool = False,
     include_normalized_pe_channels: bool = False,
+    hittime_branch: Optional[str] = None,
+    tankcluster_time_branch: Optional[str] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Build annotation-free PE rasters matching the C++ unfolded detector layout."""
     channel_count = 1 if tankcluster_only else 2
     images = np.zeros((len(arrays), height, width, channel_count), dtype=np.float32)
+    include_time_channels = bool(hittime_branch or tankcluster_time_branch)
+    if include_time_channels and not tankcluster_time_branch:
+        raise ValueError("A tank-cluster time branch is required for time channels")
+    if include_time_channels and not tankcluster_only and not hittime_branch:
+        raise ValueError("A full-event time branch is required for time channels")
+    time_weighted_sums = (
+        np.zeros_like(images) if include_time_channels else None
+    )
+    time_weights = np.zeros_like(images) if include_time_channels else None
     y_bins, x_bins = geometry.unfolded_bins(height, width)
     if tankcluster_only:
         full_aligned = np.ones(len(arrays), dtype=bool)
@@ -445,6 +545,9 @@ def build_unfolded_detector_images(
             None,
             response,
             entry_numbers,
+            time_vectors=arrays[hittime_branch] if include_time_channels else None,
+            time_weighted_sums=time_weighted_sums,
+            time_weights=time_weights,
         )
         tank_output_channel = 1
     tank_aligned = _accumulate_unfolded_channel(
@@ -459,9 +562,19 @@ def build_unfolded_detector_images(
         response,
         entry_numbers,
         response_branch_kind=1,
+        time_vectors=(
+            arrays[tankcluster_time_branch] if include_time_channels else None
+        ),
+        time_weighted_sums=time_weighted_sums,
+        time_weights=time_weights,
     )
     return (
-        _finalize_pe_channels(images, include_normalized_pe_channels),
+        _finalize_pe_channels(
+            images,
+            include_normalized_pe_channels,
+            time_weighted_sums,
+            time_weights,
+        ),
         full_aligned & tank_aligned,
     )
 
@@ -489,6 +602,8 @@ def iterate_ring_images(
     tankcluster_only: bool = False,
     ring_event_feature_names: Optional[List[str]] = None,
     include_normalized_pe_channels: bool = False,
+    hittime_branch: Optional[str] = None,
+    tankcluster_time_branch: Optional[str] = None,
 ) -> Iterator[Dict[str, object]]:
     if isinstance(event_selection, bool):
         selection_mode = "fit_individual_pmt" if event_selection else "none"
@@ -518,6 +633,19 @@ def iterate_ring_images(
             requested = [tank_branch, tankcluster_id_branch, *VERTEX_BRANCHES]
             if not tankcluster_only:
                 requested[0:0] = [hitpe_branch, hitid_branch]
+            include_time_channels = bool(hittime_branch or tankcluster_time_branch)
+            if include_time_channels:
+                if not tankcluster_time_branch:
+                    raise ValueError(
+                        "A tank-cluster time branch is required for time channels"
+                    )
+                requested.append(tankcluster_time_branch)
+                if not tankcluster_only:
+                    if not hittime_branch:
+                        raise ValueError(
+                            "A full-event time branch is required for time channels"
+                        )
+                    requested.append(hittime_branch)
             if selection_mode == "nu_mu_cc":
                 requested.extend(NU_MU_CC_CUT_BRANCHES)
             elif selection_mode == "pion_id":
@@ -562,6 +690,8 @@ def iterate_ring_images(
                     tune_entry_numbers,
                     tankcluster_only=tankcluster_only,
                     include_normalized_pe_channels=include_normalized_pe_channels,
+                    hittime_branch=hittime_branch,
+                    tankcluster_time_branch=tankcluster_time_branch,
                 )
                 detector_images, detector_aligned = build_unfolded_detector_images(
                     arrays,
@@ -576,6 +706,8 @@ def iterate_ring_images(
                     tune_entry_numbers,
                     tankcluster_only=tankcluster_only,
                     include_normalized_pe_channels=include_normalized_pe_channels,
+                    hittime_branch=hittime_branch,
+                    tankcluster_time_branch=tankcluster_time_branch,
                 )
                 aligned &= detector_aligned
                 selected = aligned.copy()

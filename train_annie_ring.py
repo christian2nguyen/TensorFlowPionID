@@ -60,6 +60,7 @@ AMBIGUOUS_SCORE_LOW = 0.20
 AMBIGUOUS_SCORE_HIGH = 0.80
 
 OPENING_ANGLE_DEGREE_BRANCHES = (
+    "truth_leading_pion_muon_opening_angle_deg",
     "trueMuonPionOpeningAngleDeg",
     "trueMuonPionOpeningAngle_deg",
     "mcMuonPionOpeningAngleDeg",
@@ -74,6 +75,8 @@ TRUTH_MUON_VECTOR_BASES = ("mc_p3_mu",)
 TRUTH_PION_VECTOR_BASES = ("mc_p3_lead_pi", "mc_p3_lead_pion")
 HADRONIC_PDGS_BRANCH = "hadronic_pdgs"
 HADRONIC_P4_BRANCH = "hadronic_p4"
+TRUTH_LEADING_PION_PDG_BRANCH = "truth_leading_pion_pdg"
+TRUTH_LEADING_PION_KE_BRANCH = "truth_leading_pion_kinetic_energy_GeV"
 TRUE_FSL_MOMENTUM_BRANCHES = (
     "trueFSLMomentum_X",
     "trueFSLMomentum_Y",
@@ -143,8 +146,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--hitpe-branch", default="hitPE")
     parser.add_argument("--hitid-branch", default="hitDetID")
+    parser.add_argument(
+        "--hittime-branch",
+        default="hitT_zeroed_mintime",
+        help="full-event relative hit-time vector aligned with --hitpe-branch",
+    )
     parser.add_argument("--tankcluster-branch")
     parser.add_argument("--tankcluster-id-branch", default="hitDetID_tankcluster")
+    parser.add_argument(
+        "--tankcluster-time-branch",
+        default="hitT_tankcluster_zeroed_mintime",
+        help="tank-cluster relative hit-time vector aligned with tank-cluster PE",
+    )
     parser.add_argument("--image-height", type=int, default=DEFAULT_HEIGHT)
     parser.add_argument("--image-width", type=int, default=DEFAULT_WIDTH)
     parser.add_argument("--detector-height", type=int, default=DEFAULT_DETECTOR_HEIGHT)
@@ -352,6 +365,8 @@ def load_data(
             include_numu_truth=False,
             ring_event_feature_names=PION_EVENT_FEATURE_NAMES,
             include_normalized_pe_channels=True,
+            hittime_branch=args.hittime_branch,
+            tankcluster_time_branch=args.tankcluster_time_branch,
         ):
             image_chunks.append(
                 chunk["images"].astype(np.float16, copy=False)
@@ -543,6 +558,7 @@ def _truth_kinematics_for_tree(
     np.ndarray,
     np.ndarray,
     np.ndarray,
+    np.ndarray,
     str,
 ]:
     """Read truth momenta and obtain the leading-pion/muon opening angle."""
@@ -554,12 +570,42 @@ def _truth_kinematics_for_tree(
     pion_momentum = np.full(entry_count, np.nan, dtype=np.float64)
     pion_total_energy = np.full(entry_count, np.nan, dtype=np.float64)
     leading_pion_pdg = np.full(entry_count, np.nan, dtype=np.float64)
+    pion_kinetic_energy = np.full(entry_count, np.nan, dtype=np.float64)
+
+    if TRUTH_LEADING_PION_PDG_BRANCH in available:
+        values = np.asarray(
+            tree[TRUTH_LEADING_PION_PDG_BRANCH].array(library="np"),
+            dtype=np.float64,
+        ).reshape(-1)
+        if len(values) != entry_count:
+            raise ValueError("Leading-pion PDG branch length differs from tree length")
+        leading_pion_pdg = values
+    if TRUTH_LEADING_PION_KE_BRANCH in available:
+        values = np.asarray(
+            tree[TRUTH_LEADING_PION_KE_BRANCH].array(library="np"),
+            dtype=np.float64,
+        ).reshape(-1)
+        if len(values) != entry_count:
+            raise ValueError(
+                "Leading-pion kinetic-energy branch length differs from tree length"
+            )
+        pion_kinetic_energy = np.where(
+            np.isfinite(values) & (values >= 0.0), values, np.nan
+        )
 
     muon_spec = _resolve_vector3_spec(available, TRUTH_MUON_VECTOR_BASES)
     pion_spec = _resolve_vector3_spec(available, TRUTH_PION_VECTOR_BASES)
     muon_source = ""
     pion_source = ""
     vector_descriptions = []
+    if TRUTH_LEADING_PION_PDG_BRANCH in available:
+        vector_descriptions.append(
+            f"leading-pion PDG from {TRUTH_LEADING_PION_PDG_BRANCH}"
+        )
+    if TRUTH_LEADING_PION_KE_BRANCH in available:
+        vector_descriptions.append(
+            f"leading-pion kinetic energy from {TRUTH_LEADING_PION_KE_BRANCH}"
+        )
     if muon_spec:
         try:
             muon_vectors = _read_vector3(tree, muon_spec)
@@ -617,8 +663,13 @@ def _truth_kinematics_for_tree(
             (
                 pion_vectors,
                 pion_total_energy,
-                leading_pion_pdg,
+                hadronic_leading_pion_pdg,
             ) = _read_leading_hadronic_pion(tree)
+            leading_pion_pdg = np.where(
+                np.isfinite(leading_pion_pdg),
+                leading_pion_pdg,
+                hadronic_leading_pion_pdg,
+            )
             pion_momentum = np.linalg.norm(pion_vectors, axis=1)
             pion_momentum[~np.isfinite(pion_vectors).all(axis=1)] = np.nan
             pion_source = "leading pion in aligned hadronic_pdgs/hadronic_p4"
@@ -696,6 +747,7 @@ def _truth_kinematics_for_tree(
         pion_momentum,
         pion_total_energy,
         leading_pion_pdg,
+        pion_kinetic_energy,
         full_description,
     )
 
@@ -711,6 +763,7 @@ def load_truth_muon_pion_kinematics(
     np.ndarray,
     np.ndarray,
     np.ndarray,
+    np.ndarray,
     str,
 ]:
     """Load truth angle and momenta for selected events in multiple ROOT files."""
@@ -719,6 +772,7 @@ def load_truth_muon_pion_kinematics(
     pion_momenta = np.full(len(entries), np.nan, dtype=np.float64)
     pion_total_energies = np.full(len(entries), np.nan, dtype=np.float64)
     leading_pion_pdgs = np.full(len(entries), np.nan, dtype=np.float64)
+    pion_kinetic_energies = np.full(len(entries), np.nan, dtype=np.float64)
     descriptions = set()
     source_strings = np.asarray(source_paths, dtype=str)
     for source in dict.fromkeys(source_strings.tolist()):
@@ -732,6 +786,7 @@ def load_truth_muon_pion_kinematics(
                     file_pion_momenta,
                     file_pion_total_energies,
                     file_leading_pion_pdgs,
+                    file_pion_kinetic_energies,
                     description,
                 ) = _truth_kinematics_for_tree(tree, scalar_degree_branch)
             local_entries = entries[mask].astype(np.int64, copy=False)
@@ -746,6 +801,9 @@ def load_truth_muon_pion_kinematics(
                 selected_entries
             ]
             leading_pion_pdgs[selected_targets] = file_leading_pion_pdgs[
+                selected_entries
+            ]
+            pion_kinetic_energies[selected_targets] = file_pion_kinetic_energies[
                 selected_entries
             ]
             descriptions.add(description)
@@ -763,6 +821,7 @@ def load_truth_muon_pion_kinematics(
         pion_momenta,
         pion_total_energies,
         leading_pion_pdgs,
+        pion_kinetic_energies,
         "; ".join(sorted(descriptions)) or "unavailable",
     )
 
@@ -901,10 +960,11 @@ def build_model(
     mrd_track_properties_train: np.ndarray,
     mrd_track_mask_train: np.ndarray,
 ) -> tf.keras.Model:
-    if angular_shape[-1] != 4 or detector_shape[-1] != 4:
+    if angular_shape[-1] != 6 or detector_shape[-1] != 6:
         raise ValueError(
             "Pion image inputs require absolute full/tankcluster PE plus "
-            "event-normalized full/tankcluster PE channels"
+            "event-normalized full/tankcluster PE and charge-weighted "
+            "relative-time channels"
         )
     if PION_EVENT_FEATURE_NAMES != ["numMRDTracks"]:
         raise ValueError("Pion scalar input must contain only numMRDTracks")
@@ -2091,6 +2151,7 @@ def plot_ambiguity_diagnostics(
     source_paths_test: np.ndarray,
     entries_test: np.ndarray,
     truth_pion_counts_test: np.ndarray,
+    truth_leading_pion_pdg: np.ndarray,
     truth_muon_pion_angles: np.ndarray,
     truth_pion_kinetic_energy: np.ndarray,
     output: Path,
@@ -2199,6 +2260,7 @@ def plot_ambiguity_diagnostics(
                 "truePiMinusCher",
                 "truePi0",
                 "truth_pion_multiplicity",
+                "truth_leading_pion_pdg",
                 "truth_leading_pion_kinetic_energy_GeV",
                 "truth_leading_pion_muon_opening_angle_deg",
                 "tankcluster_total_pe",
@@ -2215,6 +2277,7 @@ def plot_ambiguity_diagnostics(
                     float(abs(test_scores[event_index] - 0.5)),
                     *truth_pion_counts_test[event_index].astype(int),
                     int(multiplicity[event_index]),
+                    float(truth_leading_pion_pdg[event_index]),
                     float(truth_pion_kinetic_energy[event_index]),
                     float(truth_muon_pion_angles[event_index]),
                     float(tank_total_pe[event_index]),
@@ -2469,6 +2532,7 @@ def plot_misclassified_gallery(
     source_paths_test: np.ndarray,
     entries_test: np.ndarray,
     truth_pion_counts_test: np.ndarray,
+    truth_leading_pion_pdg_test: np.ndarray,
     truth_muon_pion_angles_test: np.ndarray,
     truth_muon_kinetic_energy_test: np.ndarray,
     truth_pion_kinetic_energy_test: np.ndarray,
@@ -2518,6 +2582,12 @@ def plot_misclassified_gallery(
             pi_plus, pi_minus, pi_zero = (
                 int(value) for value in truth_pion_counts_test[event_index]
             )
+            leading_pion_pdg = truth_leading_pion_pdg_test[event_index]
+            pdg_text = (
+                f"leading π PDG={int(leading_pion_pdg)}"
+                if np.isfinite(leading_pion_pdg)
+                else "leading π PDG=n/a"
+            )
             opening_angle = truth_muon_pion_angles_test[event_index]
             angle_text = (
                 f"θ(π,μ)={opening_angle:.1f}°"
@@ -2546,7 +2616,8 @@ def plot_misclassified_gallery(
                 f"{title}\n{source_name} — entry {int(entries_test[event_index])}\n"
                 f"truth={true_label}, prediction={predicted_label}, "
                 f"score={test_scores[event_index]:.3f}\n"
-                f"π⁺={pi_plus}, π⁻={pi_minus}, π⁰={pi_zero}; {angle_text}\n"
+                f"π⁺={pi_plus}, π⁻={pi_minus}, π⁰={pi_zero}; {pdg_text}; "
+                f"{angle_text}\n"
                 f"{scalar_text}\n{position_text}\n"
                 f"truth {muon_energy_text}, {pion_energy_text}"
             )
@@ -2578,6 +2649,7 @@ def plot_misclassified_event_pdf(
     source_paths_test: np.ndarray,
     entries_test: np.ndarray,
     truth_pion_counts_test: np.ndarray,
+    truth_leading_pion_pdg_test: np.ndarray,
     truth_muon_pion_angles_test: np.ndarray,
     truth_muon_kinetic_energy_test: np.ndarray,
     truth_pion_kinetic_energy_test: np.ndarray,
@@ -2655,6 +2727,12 @@ def plot_misclassified_event_pdf(
             pi_plus, pi_minus, pi_zero = (
                 int(value) for value in truth_pion_counts_test[event_index]
             )
+            leading_pion_pdg = truth_leading_pion_pdg_test[event_index]
+            pdg_text = (
+                f"leading π PDG={int(leading_pion_pdg)}"
+                if np.isfinite(leading_pion_pdg)
+                else "leading π PDG=n/a"
+            )
             opening_angle = truth_muon_pion_angles_test[event_index]
             angle_text = (
                 f"θ(π,μ)={opening_angle:.1f}°"
@@ -2684,7 +2762,8 @@ def plot_misclassified_event_pdf(
                 f"{category_title}: truth={true_label}, prediction={predicted_label}, "
                 f"score={test_scores[event_index]:.3f}\n"
                 f"{source_name} - entry {int(entries_test[event_index])}\n"
-                f"π⁺={pi_plus}, π⁻={pi_minus}, π⁰={pi_zero}; {angle_text}; "
+                f"π⁺={pi_plus}, π⁻={pi_minus}, π⁰={pi_zero}; {pdg_text}; "
+                f"{angle_text}; "
                 f"{scalar_text}\n{position_text}\n"
                 f"truth {muon_energy_text}, {pion_energy_text}"
             )
@@ -2724,6 +2803,7 @@ def plot_pion_example_pages(
     source_paths_test: np.ndarray,
     entries_test: np.ndarray,
     truth_pion_counts_test: np.ndarray,
+    truth_leading_pion_pdg_test: np.ndarray,
     truth_muon_pion_angles_test: np.ndarray,
     truth_muon_kinetic_energy_test: np.ndarray,
     truth_pion_kinetic_energy_test: np.ndarray,
@@ -2909,6 +2989,12 @@ def plot_pion_example_pages(
                 pi_plus, pi_minus, pi_zero = (
                     int(value) for value in truth_pion_counts_test[event_index]
                 )
+                leading_pion_pdg = truth_leading_pion_pdg_test[event_index]
+                pdg_text = (
+                    f"truth leading π PDG={int(leading_pion_pdg)}"
+                    if np.isfinite(leading_pion_pdg)
+                    else "truth leading π PDG=n/a"
+                )
                 source_name = Path(str(source_paths_test[event_index])).name
                 opening_angle = truth_muon_pion_angles_test[event_index]
                 angle_text = (
@@ -2947,6 +3033,7 @@ def plot_pion_example_pages(
                     f"pion_score={test_scores[event_index]:.3f} "
                     f"(threshold={threshold:.3f}, {prediction_text})\n"
                     f"Truth: π⁺={pi_plus}, π⁻={pi_minus}, π⁰={pi_zero}    "
+                    f"{pdg_text}    "
                     f"{angle_text}    {muon_energy_text}    {pion_energy_text}\n"
                     f"{scalar_text}\n{track_text}"
                 )
@@ -3181,6 +3268,7 @@ def evaluate_and_plot(
         truth_pion_momenta,
         truth_pion_total_energy,
         truth_leading_pion_pdg,
+        truth_pion_kinetic_energy_branch,
         truth_kinematics_source,
     ) = load_truth_muon_pion_kinematics(
         source_paths_test,
@@ -3218,10 +3306,15 @@ def evaluate_and_plot(
         & np.isfinite(leading_pion_mass)
         & (energy_derived_pion_ke >= 0.0)
     )
-    truth_pion_kinetic_energy = np.where(
+    derived_pion_kinetic_energy = np.where(
         valid_total_energy,
         energy_derived_pion_ke,
         momentum_derived_pion_ke,
+    )
+    truth_pion_kinetic_energy = np.where(
+        np.isfinite(truth_pion_kinetic_energy_branch),
+        truth_pion_kinetic_energy_branch,
+        derived_pion_kinetic_energy,
     )
 
     predictions_path = output.with_suffix(".test_predictions.csv")
@@ -3320,6 +3413,7 @@ def evaluate_and_plot(
         source_paths_test,
         entries_test,
         truth_pion_counts_test,
+        truth_leading_pion_pdg,
         truth_muon_pion_angles,
         truth_muon_kinetic_energy,
         truth_pion_kinetic_energy,
@@ -3333,6 +3427,7 @@ def evaluate_and_plot(
         source_paths_test,
         entries_test,
         truth_pion_counts_test,
+        truth_leading_pion_pdg,
         truth_muon_pion_angles,
         truth_pion_kinetic_energy,
         output,
@@ -3413,6 +3508,7 @@ def evaluate_and_plot(
             source_paths_test,
             entries_test,
             truth_pion_counts_test,
+            truth_leading_pion_pdg,
             truth_muon_pion_angles,
             truth_muon_kinetic_energy,
             truth_pion_kinetic_energy,
@@ -3431,6 +3527,7 @@ def evaluate_and_plot(
             source_paths_test,
             entries_test,
             truth_pion_counts_test,
+            truth_leading_pion_pdg,
             truth_muon_pion_angles,
             truth_muon_kinetic_energy,
             truth_pion_kinetic_energy,
@@ -3809,17 +3906,32 @@ def main() -> None:
             "none" if args.no_event_cuts else PION_ID_SELECTION_EXPRESSION
         ),
         "training_pmt_response": training_pmt_response,
-        "image_branches": [args.hitpe_branch, tank_branch],
+        "image_branches": [
+            args.hitpe_branch,
+            tank_branch,
+            args.hittime_branch,
+            args.tankcluster_time_branch,
+        ],
         "image_channels": [
             f"log1p_{args.hitpe_branch}",
             f"log1p_{tank_branch}",
             f"{args.hitpe_branch}_over_total_event_pe",
             f"{tank_branch}_over_total_tankcluster_pe",
+            f"log1p_charge_weighted_mean_{args.hittime_branch}",
+            f"log1p_charge_weighted_mean_{args.tankcluster_time_branch}",
         ],
         "scalar_features": PION_EVENT_FEATURE_NAMES,
         "mrd_track_start_branches": MRD_TRACK_START_BRANCHES,
         "mrd_track_property_branches": MRD_TRACK_PROPERTY_BRANCHES,
         "truth_muon_pion_opening_angle_units": "degrees",
+        "truth_annotation_branches_preferred": [
+            TRUTH_LEADING_PION_PDG_BRANCH,
+            TRUTH_LEADING_PION_KE_BRANCH,
+            OPENING_ANGLE_DEGREE_BRANCHES[0],
+        ],
+        "truth_annotation_source": evaluation_files[
+            "truth_muon_pion_kinematics_source"
+        ],
         "class_counts": {"no_pion": int(counts[0]), "pion": int(counts[1])},
         "split_class_counts": split_class_counts,
         "data_split": {
@@ -3881,7 +3993,7 @@ def main() -> None:
     metadata = {
         "model_type": "annie_pion_ring_cnn",
         "model_variant": (
-            "pion_only_absolute_and_event_normalized_pe_images_plus_mrd"
+            "pion_only_absolute_normalized_pe_and_relative_time_images_plus_mrd"
         ),
         "tensorflow_version": tf.__version__,
         "training_sources": training_sources,
@@ -3910,8 +4022,10 @@ def main() -> None:
         "pmt_response_mapped_pmt_count": metadata_response.mapped_pmt_count,
         "hitpe_branch": args.hitpe_branch,
         "hitid_branch": args.hitid_branch,
+        "hittime_branch": args.hittime_branch,
         "tankcluster_branch": tank_branch,
         "tankcluster_id_branch": args.tankcluster_id_branch,
+        "tankcluster_time_branch": args.tankcluster_time_branch,
         "image_height": args.image_height,
         "image_width": args.image_width,
         "detector_height": args.detector_height,
@@ -3921,16 +4035,26 @@ def main() -> None:
         "batch_size": args.batch_size,
         "root_chunk_size": args.chunk_size,
         "image_channel_source": (
-            "full_event_and_tankcluster_absolute_and_event_normalized"
+            "full_event_and_tankcluster_absolute_normalized_pe_and_relative_time"
         ),
-        "image_channel_count": 4,
+        "image_channel_count": 6,
         "include_normalized_pe_channels": True,
+        "include_time_channels": True,
+        "time_channel_preprocessing": (
+            "charge_weighted_mean_relative_hit_time_per_pixel_then_log1p;_"
+            "keras_channel_normalization_fitted_on_training_split"
+        ),
         "head_image_channels": {
             "pion_score": [
                 f"log1p_{args.hitpe_branch}",
                 f"log1p_{tank_branch}",
                 f"{args.hitpe_branch}_over_total_event_pe",
                 f"{tank_branch}_over_total_tankcluster_pe",
+                f"log1p_charge_weighted_mean_{args.hittime_branch}",
+                (
+                    "log1p_charge_weighted_mean_"
+                    f"{args.tankcluster_time_branch}"
+                ),
             ],
         },
         "head_scalar_features": {
@@ -3957,6 +4081,8 @@ def main() -> None:
             ),
             "hitPE_over_total_event_PE",
             "hitPE_tankcluster_over_total_tankcluster_PE",
+            f"log1p_charge_weighted_mean_{args.hittime_branch}",
+            f"log1p_charge_weighted_mean_{args.tankcluster_time_branch}",
         ],
         "projections": [
             "vertex_centered_equirectangular_with_azimuth_wrap",
@@ -3987,6 +4113,12 @@ def main() -> None:
         "label": "charged_pion_present" if args.charged_only else "any_pion_present",
         "output_heads": ["pion_score"],
         "truth_branches": ["truePiPlusCher", "truePiMinusCher", "truePi0"],
+        "preferred_truth_annotation_branches": [
+            TRUTH_LEADING_PION_PDG_BRANCH,
+            TRUTH_LEADING_PION_KE_BRANCH,
+            OPENING_ANGLE_DEGREE_BRANCHES[0],
+        ],
+        "truth_annotation_branches_are_model_inputs": False,
         "truth_muon_pion_opening_angle_annotation_only": True,
         "truth_muon_pion_opening_angle_units": "degrees",
         "truth_muon_pion_kinetic_energy_annotation_only": True,
@@ -3994,8 +4126,8 @@ def main() -> None:
         "hadronic_p4_component_order": ["px", "py", "pz", "E"],
         "hadronic_p4_units": "GeV",
         "leading_pion_definition": (
-            "highest-momentum PDG 211, -211, or 111 entry in aligned "
-            "hadronic_pdgs/hadronic_p4"
+            "truth_leading_pion_pdg when available; otherwise highest-momentum "
+            "PDG 211, -211, or 111 entry in aligned hadronic_pdgs/hadronic_p4"
         ),
         "truth_muon_momentum_fallback": (
             "trueFSLMomentum_X/Y/Z in MeV, converted to GeV; requires "
@@ -4003,7 +4135,10 @@ def main() -> None:
         ),
         "truth_momentum_units": "GeV/c",
         "truth_kinetic_energy_units": "GeV",
-        "truth_kinetic_energy_formula": "sqrt(p^2 + m^2) - m",
+        "truth_kinetic_energy_formula": (
+            "truth_leading_pion_kinetic_energy_GeV when available; otherwise "
+            "E-m or sqrt(p^2+m^2)-m"
+        ),
         "truth_particle_masses_GeV": {
             "muon": MUON_MASS_GEV,
             "charged_pion": CHARGED_PION_MASS_GEV,

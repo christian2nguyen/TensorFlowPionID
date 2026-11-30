@@ -206,9 +206,10 @@ information:
 4. A second image unfolds the physical detector into bottom endcap, barrel, and
    top endcap regions, following the geometry in
    `Draw_ANNIE_Single_Event_Detector_Image.cpp`.
-5. Full-event `hitPE` and tank-cluster `hitPE` form four channels in both views:
-   absolute `log1p(PE)` for each source plus `PE / total event PE` and
-   `tank-cluster PE / total tank-cluster PE` topology channels.
+5. Full-event and tank-cluster charge and relative hit time form six channels
+   in both views: absolute `log1p(PE)` for each charge source, `PE / total PE`
+   for each source, and a `log1p` PE-weighted mean relative-time map for each
+   matching hit-time vector.
 6. Two convolutional towers combine the ring-centered and detector-layout
    information with the MRD inputs before making one event-level `pion_score`.
 
@@ -299,6 +300,8 @@ requested when applying a saved model to detector data.
 | --- | --- | --- |
 | Full-event PMT image | `hitPE`, `hitDetID` | Aligned per-event vectors |
 | Tank-cluster PMT image | `hitPE_tankcluster` or `hitPE_tankclusters`, `hitDetID_tankcluster` | Aligned per-event vectors |
+| Full-event timing image | `hitT_zeroed_mintime` | Per-event vector aligned hit by hit with `hitPE`/`hitDetID` |
+| Tank-cluster timing image | `hitT_tankcluster_zeroed_mintime` | Per-event vector aligned hit by hit with tank-cluster PE/ID |
 | Image direction | `simpleRecoVtxX`, `simpleRecoVtxY`, `simpleRecoVtxZ` | Event scalars |
 | Pion preselection scalars | `sel_CCInclusive_reco`, `ccinc_cnn_fv_score_valid`, `ccinc_cnn_fv_score` | Event scalars |
 | Pion preselection MRD status | `MRDSide`, `MRDStop`, `MRDThrough` | Non-empty per-event vectors; element 0 is tested |
@@ -306,16 +309,18 @@ requested when applying a saved model to detector data.
 | MRD track starts | `MRDTrackStartX`, `MRDTrackStartY`, `MRDTrackStartZ` | Per-event vectors; all three lengths must agree with `numMRDTracks` |
 | MRD track properties | `MRDEnergyLoss`, `MRDTrackLength`, `MRDTrackAngle` | Per-track vectors or event scalars |
 | Pion supervision | `truePiPlusCher`, `truePiMinusCher`, `truePi0` | Training-only event scalars |
+| Preferred truth annotations | `truth_leading_pion_pdg`, `truth_leading_pion_kinetic_energy_GeV`, `truth_leading_pion_muon_opening_angle_deg` | Optional training/evaluation-only event scalars |
 
 The default pion label is true when any of the three pion truth counts is
 positive. `--charged-only` changes it to require `truePiPlusCher` or
 `truePiMinusCher`. Both pion classes must remain after selection. `trueFV` and
 `mc_is_numu_cc` are not read or required by this trainer.
 
-Truth momentum or opening-angle branches are optional. The preferred pion
-fallback uses aligned `hadronic_pdgs` and `hadronic_p4`, where each p4 is
-`[px, py, pz, E]` in GeV. These values are used only to annotate held-out
-diagnostic figures and never enter a network head.
+The three scalar leading-pion truth branches are preferred for the PDG,
+kinetic energy, and opening angle when present. Missing values fall back to
+aligned `hadronic_pdgs` and `hadronic_p4`, where each p4 is `[px, py, pz, E]`
+in GeV. These values are used only to annotate and slice held-out diagnostics;
+they never enter a network head.
 
 Train and score the ring model:
 
@@ -353,9 +358,10 @@ Reducing `--batch-size` lowers TensorFlow activation memory, while reducing
 the selected events. A CUDA `cuInit` error followed by CPU training is normally
 informational on a node without a usable GPU; a final bare `Killed` message is
 the sign that the operating system terminated the process for memory use.
-The pion model now stores four image channels rather than two, so its image RAM
-is approximately doubled. Start with `--batch-size 32 --chunk-size "25 MB"` on
-the CPU worker and reduce the batch size to 16 if the process is still killed.
+The pion model now stores six image channels rather than the original two, so
+its image-array RAM is approximately tripled. Start with `--batch-size 32` and
+`--chunk-size "25 MB"` on the CPU worker, then reduce the batch size to 16 if
+the process is still killed.
 
 ### Pion-only prediction
 
@@ -547,7 +553,11 @@ event samples in the two lists.
 This command is **Model C**, a hybrid pion-only classifier. `pion_score` uses
 absolute and event-normalized versions of the full-event `hitPE` channel and
 the `hitPE_tankcluster` (or `hitPE_tankclusters`) channel in the angular and
-unfolded image views. The normalized channels preserve ring topology while the
+unfolded image views. It also uses PE-weighted mean relative-time images built
+from `hitT_zeroed_mintime` and `hitT_tankcluster_zeroed_mintime`. Relative time
+is compressed with `log1p` and then standardized by the Keras normalization
+layer fitted on the training split; it is not divided by an event-wide sum of
+times. The normalized charge channels preserve ring topology while the
 absolute channels retain total-light information. The
 scalar tensor contains only `numMRDTracks`. A second input preserves up to four
 exact start positions
@@ -566,7 +576,7 @@ through `numMRDTracks`, and the truncated-event count is saved in the model JSON
 metadata. `clusterChargeBalance_tankcluster_pmt_filtered` is neither a model
 input nor an event-selection cut.
 
-The MRD representation and all four image channels feed the one pion head.
+The MRD representation and all six image channels feed the one pion head.
 `pion_score` is supervised only by the pion truth label. The only decision
 option is `--pion-threshold` (also accepted as `--threshold`). Scoring CSVs and
 the exported SavedModel contain only `pion_score`.
@@ -597,7 +607,8 @@ mixed-pion, and no-pion score distributions; pion multiplicity; leading-pion
 kinetic energy; muon-pion opening angle; tank-cluster total PE; occupied
 tank-cluster image bins; and the joint kinetic-energy/opening-angle plane. The
 companion binned CSV records the statistics behind each curve, while the event
-CSV identifies the exact source file and tree entry for every uncertain event.
+CSV identifies the exact source file, tree entry, and leading-pion PDG for
+every uncertain event.
 
 One multipage PDF contains up to 20 unique held-out truth-pion events for visual
 validation. It samples charged pions, the highest-scoring pions, events nearest
@@ -637,16 +648,20 @@ versus threshold, a confusion matrix, a probability-calibration curve, training
 history plots, the most confident misclassified events, Grad-CAM examples for
 the pion image towers, and the multipage pion-example PDF. Each event page shows
 the full-event and tank-cluster PE channels in both angular and unfolded views,
-plus angular and unfolded Grad-CAM heatmaps. These pion-head maps use both PE
-channels and are overlaid on
-full-event `hitPE` for detector-coordinate context. The annotation also reports the truth
-opening angle in degrees between the muon and leading pion. The leading pion is
-the highest-momentum `211`, `-211`, or `111` entry in aligned `hadronic_pdgs`
-and `hadronic_p4`; p4 order is `[px, py, pz, E]` in GeV. Muon momentum falls
+plus angular and unfolded Grad-CAM heatmaps. These pion-head maps measure the
+combined influence of all six charge/time channels and are overlaid on
+full-event `hitPE` for detector-coordinate context. The annotation also reports
+the leading-pion PDG and truth opening angle in degrees between the muon and
+leading pion. When present, `truth_leading_pion_pdg`,
+`truth_leading_pion_kinetic_energy_GeV`, and
+`truth_leading_pion_muon_opening_angle_deg` are used directly. Otherwise, the
+leading pion is the highest-momentum `211`, `-211`, or `111` entry in aligned
+`hadronic_pdgs` and `hadronic_p4`; p4 order is `[px, py, pz, E]` in GeV. Muon momentum falls
 back to `trueFSLMomentum_X/Y/Z`, converted from MeV to GeV and restricted to
 `abs(trueFSLPdg) == 13` when that PDG branch is present. None of these truth
-values is supplied to the CNN. Leading-pion kinetic energy is calculated as
-`E - m`; the existing momentum-and-mass calculation is retained as a fallback.
+values is supplied to the CNN. When the direct kinetic-energy branch is absent,
+leading-pion kinetic energy is calculated as `E - m`; the existing
+momentum-and-mass calculation is retained as a fallback.
 Muon kinetic energy uses `T = sqrt(p^2 + m^2) - m`. Energies are reported in
 GeV. The pion-muon opening angle is always written in degrees: radian truth
 branches and angles derived with `arccos` are converted before plotting or CSV
