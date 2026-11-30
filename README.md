@@ -333,7 +333,7 @@ Train and score the ring model:
 python train_annie_ring.py simulation_*.root \
   --tree phaseIITriggerTree \
   --pion-threshold 0.70 \
-  --epochs 100 \
+  --epochs 45 \
   --batch-size 64 \
   --output artifacts/annie_ring_pion.keras
 
