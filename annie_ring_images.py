@@ -303,10 +303,12 @@ def _finalize_pe_channels(
     include_normalized_pe_channels: bool,
     time_weighted_sums: Optional[np.ndarray] = None,
     time_weights: Optional[np.ndarray] = None,
+    include_absolute_pe_channels: bool = True,
 ) -> np.ndarray:
     """Build absolute/normalized PE and charge-weighted relative-time channels."""
-    absolute_channels = np.log1p(images)
-    output_channels = [absolute_channels]
+    output_channels = []
+    if include_absolute_pe_channels:
+        output_channels.append(np.log1p(images))
     if include_normalized_pe_channels:
         totals = np.sum(images, axis=(1, 2), keepdims=True, dtype=np.float64)
         normalized_channels = np.divide(
@@ -326,6 +328,8 @@ def _finalize_pe_channels(
             where=time_weights > 0.0,
         )
         output_channels.append(np.log1p(np.maximum(mean_relative_time, 0.0)))
+    if not output_channels:
+        raise ValueError("At least one PE or time image channel must be enabled")
     return np.concatenate(output_channels, axis=-1).astype(np.float32, copy=False)
 
 
@@ -342,6 +346,7 @@ def build_ring_images(
     entry_numbers: Optional[np.ndarray] = None,
     tankcluster_only: bool = False,
     include_normalized_pe_channels: bool = False,
+    include_absolute_pe_channels: bool = True,
     hittime_branch: Optional[str] = None,
     tankcluster_time_branch: Optional[str] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -399,6 +404,7 @@ def build_ring_images(
         include_normalized_pe_channels,
         time_weighted_sums,
         time_weights,
+        include_absolute_pe_channels,
     )
     # Duplicate the periodic azimuth edge so the first convolution can see rings
     # crossing -pi/+pi as a connected pattern.
@@ -517,6 +523,7 @@ def build_unfolded_detector_images(
     entry_numbers: Optional[np.ndarray] = None,
     tankcluster_only: bool = False,
     include_normalized_pe_channels: bool = False,
+    include_absolute_pe_channels: bool = True,
     hittime_branch: Optional[str] = None,
     tankcluster_time_branch: Optional[str] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -577,6 +584,7 @@ def build_unfolded_detector_images(
             include_normalized_pe_channels,
             time_weighted_sums,
             time_weights,
+            include_absolute_pe_channels,
         ),
         full_aligned & tank_aligned,
     )
@@ -796,6 +804,7 @@ def iterate_ring_images(
     tankcluster_only: bool = False,
     ring_event_feature_names: Optional[List[str]] = None,
     include_normalized_pe_channels: bool = False,
+    include_absolute_pe_channels: bool = True,
     hittime_branch: Optional[str] = None,
     tankcluster_time_branch: Optional[str] = None,
 ) -> Iterator[Dict[str, object]]:
@@ -876,6 +885,7 @@ def iterate_ring_images(
                     tune_entry_numbers,
                     tankcluster_only=tankcluster_only,
                     include_normalized_pe_channels=include_normalized_pe_channels,
+                    include_absolute_pe_channels=include_absolute_pe_channels,
                     hittime_branch=hittime_branch,
                     tankcluster_time_branch=tankcluster_time_branch,
                 )
@@ -892,6 +902,7 @@ def iterate_ring_images(
                     tune_entry_numbers,
                     tankcluster_only=tankcluster_only,
                     include_normalized_pe_channels=include_normalized_pe_channels,
+                    include_absolute_pe_channels=include_absolute_pe_channels,
                     hittime_branch=hittime_branch,
                     tankcluster_time_branch=tankcluster_time_branch,
                 )

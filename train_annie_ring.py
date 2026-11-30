@@ -146,18 +146,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--hitpe-branch", default="hitPE")
     parser.add_argument("--hitid-branch", default="hitDetID")
-    parser.add_argument(
-        "--hittime-branch",
-        default="hitT_zeroed_mintime",
-        help="full-event relative hit-time vector aligned with --hitpe-branch",
-    )
     parser.add_argument("--tankcluster-branch")
     parser.add_argument("--tankcluster-id-branch", default="hitDetID_tankcluster")
-    parser.add_argument(
-        "--tankcluster-time-branch",
-        default="hitT_tankcluster_zeroed_mintime",
-        help="tank-cluster relative hit-time vector aligned with tank-cluster PE",
-    )
     parser.add_argument("--image-height", type=int, default=DEFAULT_HEIGHT)
     parser.add_argument("--image-width", type=int, default=DEFAULT_WIDTH)
     parser.add_argument("--detector-height", type=int, default=DEFAULT_DETECTOR_HEIGHT)
@@ -365,8 +355,7 @@ def load_data(
             include_numu_truth=False,
             ring_event_feature_names=PION_EVENT_FEATURE_NAMES,
             include_normalized_pe_channels=True,
-            hittime_branch=args.hittime_branch,
-            tankcluster_time_branch=args.tankcluster_time_branch,
+            include_absolute_pe_channels=False,
         ):
             image_chunks.append(
                 chunk["images"].astype(np.float16, copy=False)
@@ -960,11 +949,10 @@ def build_model(
     mrd_track_properties_train: np.ndarray,
     mrd_track_mask_train: np.ndarray,
 ) -> tf.keras.Model:
-    if angular_shape[-1] != 6 or detector_shape[-1] != 6:
+    if angular_shape[-1] != 2 or detector_shape[-1] != 2:
         raise ValueError(
-            "Pion image inputs require absolute full/tankcluster PE plus "
-            "event-normalized full/tankcluster PE and charge-weighted "
-            "relative-time channels"
+            "Pion image inputs require only event-normalized full-event and "
+            "tank-cluster PE channels"
         )
     if PION_EVENT_FEATURE_NAMES != ["numMRDTracks"]:
         raise ValueError("Pion scalar input must contain only numMRDTracks")
@@ -1902,68 +1890,20 @@ def plot_score_band_confusion_matrix(
     return path.name
 
 
-def _detector_channel_observables(
+def _detector_channel_occupancy(
     detector_images: np.ndarray,
     channel: int,
     batch_size: int = 512,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Recover total PE and occupied detector bins from one log1p image channel."""
-    totals = np.zeros(len(detector_images), dtype=np.float64)
+) -> np.ndarray:
+    """Count occupied bins in one normalized detector-image channel."""
     occupied = np.zeros(len(detector_images), dtype=np.float64)
     for start in range(0, len(detector_images), batch_size):
         stop = min(start + batch_size, len(detector_images))
-        linear_pe = np.expm1(
-            detector_images[start:stop, :, :, channel].astype(np.float32)
+        values = detector_images[start:stop, :, :, channel].astype(
+            np.float32, copy=False
         )
-        totals[start:stop] = np.sum(linear_pe, axis=(1, 2), dtype=np.float64)
-        occupied[start:stop] = np.count_nonzero(linear_pe > 0.0, axis=(1, 2))
-    return totals, occupied
-
-
-def _detector_timing_observables(
-    detector_images: np.ndarray,
-    charge_channel: int,
-    time_channel: int,
-    batch_size: int = 512,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Recover event PE-weighted timing mean/spread from detector images."""
-    means = np.full(len(detector_images), np.nan, dtype=np.float64)
-    standard_deviations = np.full(len(detector_images), np.nan, dtype=np.float64)
-    for start in range(0, len(detector_images), batch_size):
-        stop = min(start + batch_size, len(detector_images))
-        charge = np.expm1(
-            detector_images[start:stop, :, :, charge_channel].astype(np.float32)
-        )
-        relative_time = np.expm1(
-            detector_images[start:stop, :, :, time_channel].astype(np.float32)
-        )
-        valid = (
-            np.isfinite(charge)
-            & (charge > 0.0)
-            & np.isfinite(relative_time)
-            & (relative_time >= 0.0)
-        )
-        weights = np.where(valid, charge, 0.0)
-        values = np.where(valid, relative_time, 0.0)
-        total_weight = np.sum(weights, axis=(1, 2), dtype=np.float64)
-        weighted_sum = np.sum(weights * values, axis=(1, 2), dtype=np.float64)
-        batch_means = np.divide(
-            weighted_sum,
-            total_weight,
-            out=np.full(stop - start, np.nan, dtype=np.float64),
-            where=total_weight > 0.0,
-        )
-        weighted_second_moment = np.divide(
-            np.sum(weights * values * values, axis=(1, 2), dtype=np.float64),
-            total_weight,
-            out=np.full(stop - start, np.nan, dtype=np.float64),
-            where=total_weight > 0.0,
-        )
-        means[start:stop] = batch_means
-        standard_deviations[start:stop] = np.sqrt(
-            np.maximum(weighted_second_moment - batch_means * batch_means, 0.0)
-        )
-    return means, standard_deviations
+        occupied[start:stop] = np.count_nonzero(values > 0.0, axis=(1, 2))
+    return occupied
 
 
 def _quantile_edges(values: np.ndarray, mask: np.ndarray, bins: int = 8) -> np.ndarray:
@@ -2213,15 +2153,7 @@ def plot_ambiguity_diagnostics(
     ) > 0
     neutral = truth_pion_counts_test[:, 2] > 0
     multiplicity = np.sum(truth_pion_counts_test, axis=1).astype(np.int64)
-    tank_total_pe, tank_occupied_bins = _detector_channel_observables(
-        detector_images_test, 1
-    )
-    full_time_mean, full_time_std = _detector_timing_observables(
-        detector_images_test, 0, 4
-    )
-    tank_time_mean, tank_time_std = _detector_timing_observables(
-        detector_images_test, 1, 5
-    )
+    tank_occupied_bins = _detector_channel_occupancy(detector_images_test, 1)
 
     variable_specs = [
         (
@@ -2239,45 +2171,10 @@ def plot_ambiguity_diagnostics(
             y_test == 1,
         ),
         (
-            "tankcluster_total_pe",
-            "Tank-cluster charge",
-            "Tank-cluster total PE reconstructed from image",
-            tank_total_pe,
-            np.ones(len(y_test), dtype=bool),
-        ),
-        (
             "tankcluster_occupied_detector_bins",
             "Tank-cluster image occupancy",
             "Occupied tank-cluster detector-image bins",
             tank_occupied_bins,
-            np.ones(len(y_test), dtype=bool),
-        ),
-        (
-            "full_event_pe_weighted_mean_relative_hit_time",
-            "Full-event hit timing",
-            "Full-event PE-weighted mean relative hit time",
-            full_time_mean,
-            np.ones(len(y_test), dtype=bool),
-        ),
-        (
-            "tankcluster_pe_weighted_mean_relative_hit_time",
-            "Tank-cluster hit timing",
-            "Tank-cluster PE-weighted mean relative hit time",
-            tank_time_mean,
-            np.ones(len(y_test), dtype=bool),
-        ),
-        (
-            "full_event_pe_weighted_relative_hit_time_std",
-            "Full-event timing spread",
-            "Full-event PE-weighted relative hit-time standard deviation",
-            full_time_std,
-            np.ones(len(y_test), dtype=bool),
-        ),
-        (
-            "tankcluster_pe_weighted_relative_hit_time_std",
-            "Tank-cluster timing spread",
-            "Tank-cluster PE-weighted relative hit-time standard deviation",
-            tank_time_std,
             np.ones(len(y_test), dtype=bool),
         ),
     ]
@@ -2343,12 +2240,7 @@ def plot_ambiguity_diagnostics(
                 "truth_leading_pion_pdg",
                 "truth_leading_pion_kinetic_energy_GeV",
                 "truth_leading_pion_muon_opening_angle_deg",
-                "tankcluster_total_pe",
                 "tankcluster_occupied_detector_bins",
-                "full_event_pe_weighted_mean_relative_hit_time",
-                "tankcluster_pe_weighted_mean_relative_hit_time",
-                "full_event_pe_weighted_relative_hit_time_std",
-                "tankcluster_pe_weighted_relative_hit_time_std",
             ]
         )
         for event_index in ambiguous_indices:
@@ -2364,12 +2256,7 @@ def plot_ambiguity_diagnostics(
                     float(truth_leading_pion_pdg[event_index]),
                     float(truth_pion_kinetic_energy[event_index]),
                     float(truth_muon_pion_angles[event_index]),
-                    float(tank_total_pe[event_index]),
                     int(tank_occupied_bins[event_index]),
-                    float(full_time_mean[event_index]),
-                    float(tank_time_mean[event_index]),
-                    float(full_time_std[event_index]),
-                    float(tank_time_std[event_index]),
                 ]
             )
 
@@ -2863,14 +2750,14 @@ def plot_misclassified_event_pdf(
                 aspect="auto",
                 cmap="magma",
             )
-            axes[0].set_title("Angular full hitPE")
+            axes[0].set_title("Angular full hitPE / total event PE")
             axes[1].imshow(
                 detector_images_test[event_index][:, :, 0],
                 origin="lower",
                 aspect="equal",
                 cmap="magma",
             )
-            axes[1].set_title("Unfolded full hitPE")
+            axes[1].set_title("Unfolded full hitPE / total event PE")
             fig.suptitle(annotation, fontsize=10)
             fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.88))
             pdf.savefig(fig)
@@ -2975,7 +2862,7 @@ def plot_pion_example_pages(
         metadata={
             "Title": "ANNIE held-out truth-pion examples",
             "Subject": (
-                "Readable event information plus PMT charge, timing, and "
+                "Readable event information plus normalized PMT charge and "
                 "Grad-CAM maps"
             ),
         },
@@ -3008,100 +2895,58 @@ def plot_pion_example_pages(
                 example_number += 1
                 angular = angular_batch[row_index][:, 1:-1, :]
                 detector = detector_batch[row_index]
-                fig = plt.figure(figsize=(18, 12))
+                fig = plt.figure(figsize=(14, 10.5))
                 grid = fig.add_gridspec(
                     3,
-                    5,
+                    3,
                     height_ratios=(1.25, 3.2, 3.2),
                     left=0.035,
-                    right=0.925,
+                    right=0.985,
                     bottom=0.055,
                     top=0.925,
                     hspace=0.30,
-                    wspace=0.24,
+                    wspace=0.25,
                 )
                 info_axis = fig.add_subplot(grid[0, :])
                 info_axis.axis("off")
                 angular_axes = [
-                    fig.add_subplot(grid[1, column]) for column in range(5)
+                    fig.add_subplot(grid[1, column]) for column in range(3)
                 ]
                 detector_axes = [
-                    fig.add_subplot(grid[2, column]) for column in range(5)
+                    fig.add_subplot(grid[2, column]) for column in range(3)
                 ]
 
                 angular_axes[0].imshow(
                     angular[:, :, 0], origin="lower", aspect="auto", cmap="magma"
                 )
-                angular_axes[0].set_title("Angular full hitPE", fontsize=9)
+                angular_axes[0].set_title(
+                    "Angular full hitPE / total event PE", fontsize=9
+                )
                 angular_axes[1].imshow(
                     angular[:, :, 1], origin="lower", aspect="auto", cmap="magma"
                 )
                 angular_axes[1].set_title(
-                    "Angular tank-cluster hitPE", fontsize=9
+                    "Angular tank-cluster hitPE / total tank PE", fontsize=9
                 )
 
                 detector_axes[0].imshow(
                     detector[:, :, 0], origin="lower", aspect="equal", cmap="magma"
                 )
-                detector_axes[0].set_title("Unfolded full hitPE", fontsize=9)
+                detector_axes[0].set_title(
+                    "Unfolded full hitPE / total event PE", fontsize=9
+                )
                 detector_axes[1].imshow(
                     detector[:, :, 1], origin="lower", aspect="equal", cmap="magma"
                 )
                 detector_axes[1].set_title(
-                    "Unfolded tank-cluster hitPE", fontsize=9
-                )
-
-                timing_maps = [
-                    angular[:, :, 4],
-                    angular[:, :, 5],
-                    detector[:, :, 4],
-                    detector[:, :, 5],
-                ]
-                finite_timing_maxima = [
-                    float(np.nanmax(values))
-                    for values in timing_maps
-                    if np.any(np.isfinite(values))
-                ]
-                timing_vmax = max(finite_timing_maxima, default=1.0)
-                timing_vmax = max(timing_vmax, 1e-6)
-                timing_axes = [
-                    angular_axes[2],
-                    angular_axes[3],
-                    detector_axes[2],
-                    detector_axes[3],
-                ]
-                timing_aspects = ["auto", "auto", "equal", "equal"]
-                timing_titles = [
-                    "Angular full hitT\n(log1p PE-weighted mean)",
-                    "Angular tank-cluster hitT\n(log1p PE-weighted mean)",
-                    "Unfolded full hitT\n(log1p PE-weighted mean)",
-                    "Unfolded tank-cluster hitT\n(log1p PE-weighted mean)",
-                ]
-                timing_artist = None
-                for axis, values, aspect, title in zip(
-                    timing_axes, timing_maps, timing_aspects, timing_titles
-                ):
-                    timing_artist = axis.imshow(
-                        values,
-                        origin="lower",
-                        aspect=aspect,
-                        cmap="cividis",
-                        vmin=0.0,
-                        vmax=timing_vmax,
-                    )
-                    axis.set_title(title, fontsize=8.5)
-                colorbar_axis = fig.add_axes([0.945, 0.12, 0.012, 0.51])
-                fig.colorbar(
-                    timing_artist,
-                    cax=colorbar_axis,
-                    label="log1p(PE-weighted mean relative hit time)",
+                    "Unfolded tank-cluster hitPE / total tank PE", fontsize=9
                 )
 
                 angular_heat = angular_heatmaps[row_index][:, 1:-1]
-                angular_axes[4].imshow(
+                angular_axes[2].imshow(
                     angular[:, :, 0], origin="lower", aspect="auto", cmap="gray"
                 )
-                angular_axes[4].imshow(
+                angular_axes[2].imshow(
                     angular_heat,
                     origin="lower",
                     aspect="auto",
@@ -3110,14 +2955,14 @@ def plot_pion_example_pages(
                     vmin=0.0,
                     vmax=1.0,
                 )
-                angular_axes[4].set_title(
+                angular_axes[2].set_title(
                     "Angular Grad-CAM\n(red = strongest influence)", fontsize=9
                 )
 
-                detector_axes[4].imshow(
+                detector_axes[2].imshow(
                     detector[:, :, 0], origin="lower", aspect="equal", cmap="gray"
                 )
-                detector_axes[4].imshow(
+                detector_axes[2].imshow(
                     detector_heatmaps[row_index],
                     origin="lower",
                     aspect="equal",
@@ -3126,7 +2971,7 @@ def plot_pion_example_pages(
                     vmin=0.0,
                     vmax=1.0,
                 )
-                detector_axes[4].set_title(
+                detector_axes[2].set_title(
                     "Unfolded Grad-CAM\n(red = strongest influence)", fontsize=9
                 )
 
@@ -4050,19 +3895,10 @@ def main() -> None:
             "none" if args.no_event_cuts else PION_ID_SELECTION_EXPRESSION
         ),
         "training_pmt_response": training_pmt_response,
-        "image_branches": [
-            args.hitpe_branch,
-            tank_branch,
-            args.hittime_branch,
-            args.tankcluster_time_branch,
-        ],
+        "image_branches": [args.hitpe_branch, tank_branch],
         "image_channels": [
-            f"log1p_{args.hitpe_branch}",
-            f"log1p_{tank_branch}",
             f"{args.hitpe_branch}_over_total_event_pe",
             f"{tank_branch}_over_total_tankcluster_pe",
-            f"log1p_charge_weighted_mean_{args.hittime_branch}",
-            f"log1p_charge_weighted_mean_{args.tankcluster_time_branch}",
         ],
         "scalar_features": PION_EVENT_FEATURE_NAMES,
         "mrd_track_start_branches": MRD_TRACK_START_BRANCHES,
@@ -4136,9 +3972,7 @@ def main() -> None:
     )
     metadata = {
         "model_type": "annie_pion_ring_cnn",
-        "model_variant": (
-            "pion_only_absolute_normalized_pe_and_relative_time_images_plus_mrd"
-        ),
+        "model_variant": "pion_only_event_normalized_pe_images_plus_mrd",
         "tensorflow_version": tf.__version__,
         "training_sources": training_sources,
         "training_source_groups": response_info["groups"],
@@ -4166,10 +4000,8 @@ def main() -> None:
         "pmt_response_mapped_pmt_count": metadata_response.mapped_pmt_count,
         "hitpe_branch": args.hitpe_branch,
         "hitid_branch": args.hitid_branch,
-        "hittime_branch": args.hittime_branch,
         "tankcluster_branch": tank_branch,
         "tankcluster_id_branch": args.tankcluster_id_branch,
-        "tankcluster_time_branch": args.tankcluster_time_branch,
         "image_height": args.image_height,
         "image_width": args.image_width,
         "detector_height": args.detector_height,
@@ -4178,55 +4010,23 @@ def main() -> None:
         "training_data_feeding": "indexed_batches_without_split_copies",
         "batch_size": args.batch_size,
         "root_chunk_size": args.chunk_size,
-        "image_channel_source": (
-            "full_event_and_tankcluster_absolute_normalized_pe_and_relative_time"
-        ),
-        "image_channel_count": 6,
+        "image_channel_source": "full_event_and_tankcluster_normalized_pe_only",
+        "image_channel_count": 2,
+        "include_absolute_pe_channels": False,
         "include_normalized_pe_channels": True,
-        "include_time_channels": True,
-        "time_channel_preprocessing": (
-            "charge_weighted_mean_relative_hit_time_per_pixel_then_log1p;_"
-            "keras_channel_normalization_fitted_on_training_split"
-        ),
+        "include_time_channels": False,
         "head_image_channels": {
             "pion_score": [
-                f"log1p_{args.hitpe_branch}",
-                f"log1p_{tank_branch}",
                 f"{args.hitpe_branch}_over_total_event_pe",
                 f"{tank_branch}_over_total_tankcluster_pe",
-                f"log1p_charge_weighted_mean_{args.hittime_branch}",
-                (
-                    "log1p_charge_weighted_mean_"
-                    f"{args.tankcluster_time_branch}"
-                ),
             ],
         },
         "head_scalar_features": {
             "pion_score": ["numMRDTracks"],
         },
         "channels": [
-            (
-                "log1p_mixed_raw_and_tuned_hitPE"
-                if training_pmt_response == "mixed"
-                else (
-                    "log1p_tuned_hitPE"
-                    if training_pmt_response == "tuned"
-                    else "log1p_hitPE"
-                )
-            ),
-            (
-                "log1p_mixed_raw_and_tuned_hitPE_tankcluster"
-                if training_pmt_response == "mixed"
-                else (
-                    "log1p_tuned_hitPE_tankcluster"
-                    if training_pmt_response == "tuned"
-                    else "log1p_hitPE_tankcluster"
-                )
-            ),
             "hitPE_over_total_event_PE",
             "hitPE_tankcluster_over_total_tankcluster_PE",
-            f"log1p_charge_weighted_mean_{args.hittime_branch}",
-            f"log1p_charge_weighted_mean_{args.tankcluster_time_branch}",
         ],
         "projections": [
             "vertex_centered_equirectangular_with_azimuth_wrap",

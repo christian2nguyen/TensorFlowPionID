@@ -244,6 +244,9 @@ def main() -> None:
             include_normalized_pe_channels=bool(
                 metadata.get("include_normalized_pe_channels", False)
             ),
+            include_absolute_pe_channels=bool(
+                metadata.get("include_absolute_pe_channels", True)
+            ),
             hittime_branch=(
                 metadata.get("hittime_branch")
                 if metadata.get("include_time_channels", False)
