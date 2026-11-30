@@ -582,6 +582,198 @@ def build_unfolded_detector_images(
     )
 
 
+def _ring_input_requirements(
+    tree,
+    selection_mode: str,
+    hitpe_branch: str,
+    hitid_branch: str,
+    tankcluster_branch: Optional[str],
+    tankcluster_id_branch: str,
+    include_truth: bool,
+    include_fv_truth: bool,
+    include_numu_truth: bool,
+    include_ring_event_features: bool,
+    scalar_feature_names: List[str],
+    tankcluster_only: bool,
+    hittime_branch: Optional[str],
+    tankcluster_time_branch: Optional[str],
+) -> Tuple[str, List[str], List[str], List[List[str]]]:
+    """Resolve and classify all branches needed to construct ring inputs."""
+    tank_branch = resolve_tankcluster_branch(tree, tankcluster_branch)
+    requested = [tank_branch, tankcluster_id_branch, *VERTEX_BRANCHES]
+    vector_branches = [tank_branch, tankcluster_id_branch]
+    alignment_groups = [[tank_branch, tankcluster_id_branch]]
+    if not tankcluster_only:
+        requested[0:0] = [hitpe_branch, hitid_branch]
+        vector_branches[0:0] = [hitpe_branch, hitid_branch]
+        alignment_groups.insert(0, [hitpe_branch, hitid_branch])
+
+    include_time_channels = bool(hittime_branch or tankcluster_time_branch)
+    if include_time_channels:
+        if not tankcluster_time_branch:
+            raise ValueError(
+                "A tank-cluster time branch is required for time channels"
+            )
+        requested.append(tankcluster_time_branch)
+        vector_branches.append(tankcluster_time_branch)
+        alignment_groups[-1].append(tankcluster_time_branch)
+        if not tankcluster_only:
+            if not hittime_branch:
+                raise ValueError(
+                    "A full-event time branch is required for time channels"
+                )
+            requested.append(hittime_branch)
+            vector_branches.append(hittime_branch)
+            alignment_groups[0].append(hittime_branch)
+
+    if selection_mode == "nu_mu_cc":
+        requested.extend(NU_MU_CC_CUT_BRANCHES)
+    elif selection_mode == "pion_id":
+        requested.extend(PION_ID_CUT_BRANCHES)
+        vector_branches.extend(["MRDSide", "MRDStop", "MRDThrough"])
+    elif selection_mode == "fit_individual_pmt":
+        requested.extend(FIT_INDIVIDUAL_PMT_CUT_BRANCHES)
+    elif selection_mode == "legacy_bdt":
+        requested.extend(BDT_CUT_BRANCHES)
+    if include_truth:
+        requested.extend(TRUTH_BRANCHES)
+    if include_fv_truth:
+        requested.append(TRUE_FV_BRANCH)
+    if include_numu_truth:
+        requested.append(TRUE_NUMU_BRANCH)
+    if include_ring_event_features:
+        requested.extend(scalar_feature_names)
+        requested.extend(MRD_TRACK_START_BRANCHES)
+        requested.extend(MRD_TRACK_PROPERTY_BRANCHES)
+        vector_branches.extend(MRD_TRACK_START_BRANCHES)
+
+    return (
+        tank_branch,
+        list(dict.fromkeys(requested)),
+        list(dict.fromkeys(vector_branches)),
+        alignment_groups,
+    )
+
+
+def _preflight_ring_input_files(
+    paths: List[Path],
+    tree_name: str,
+    selection_mode: str,
+    hitpe_branch: str,
+    hitid_branch: str,
+    tankcluster_branch: Optional[str],
+    tankcluster_id_branch: str,
+    include_truth: bool,
+    include_fv_truth: bool,
+    include_numu_truth: bool,
+    include_ring_event_features: bool,
+    scalar_feature_names: List[str],
+    tankcluster_only: bool,
+    hittime_branch: Optional[str],
+    tankcluster_time_branch: Optional[str],
+) -> None:
+    """Check every input ROOT file before constructing any image chunks."""
+    failures = []
+    for path in paths:
+        print(f"Checking input ROOT file: {path}")
+        try:
+            with uproot.open(path) as root_file:
+                if tree_name not in root_file:
+                    available_trees = [key.split(";")[0] for key in root_file.keys()]
+                    raise ValueError(
+                        f"tree {tree_name!r} was not found; available top-level "
+                        f"objects: {', '.join(available_trees) or '(none)'}"
+                    )
+                tree = root_file[tree_name]
+                try:
+                    (
+                        tank_branch,
+                        requested,
+                        vector_branches,
+                        alignment_groups,
+                    ) = _ring_input_requirements(
+                        tree,
+                        selection_mode,
+                        hitpe_branch,
+                        hitid_branch,
+                        tankcluster_branch,
+                        tankcluster_id_branch,
+                        include_truth,
+                        include_fv_truth,
+                        include_numu_truth,
+                        include_ring_event_features,
+                        scalar_feature_names,
+                        tankcluster_only,
+                        hittime_branch,
+                        tankcluster_time_branch,
+                    )
+                except ValueError as error:
+                    raise ValueError(
+                        f"input configuration or branch resolution failed: {error}"
+                    ) from error
+
+                available = set(tree.keys())
+                missing = [name for name in requested if name not in available]
+                if missing:
+                    raise ValueError(
+                        "missing required branches: " + ", ".join(missing)
+                    )
+
+                sample_stop = min(10, int(tree.num_entries))
+                samples = tree.arrays(
+                    vector_branches,
+                    entry_start=0,
+                    entry_stop=sample_stop,
+                    library="ak",
+                )
+                sampled_counts = {}
+                layout_errors = []
+                for name in vector_branches:
+                    try:
+                        sampled_counts[name] = _numpy(
+                            ak.num(samples[name], axis=1), np.int64
+                        )
+                    except Exception:
+                        branch = tree[name]
+                        layout_errors.append(
+                            f"{name} must be a per-event vector but has ROOT type "
+                            f"{getattr(branch, 'typename', 'unknown')!r} and "
+                            f"Awkward type {ak.type(samples[name])}"
+                        )
+                for group in alignment_groups:
+                    if any(name not in sampled_counts for name in group):
+                        continue
+                    reference = sampled_counts[group[0]]
+                    mismatched = np.zeros(len(reference), dtype=bool)
+                    for name in group[1:]:
+                        mismatched |= sampled_counts[name] != reference
+                    if np.any(mismatched):
+                        layout_errors.append(
+                            "sampled per-event vector lengths disagree for "
+                            + ", ".join(group)
+                            + f" ({int(np.count_nonzero(mismatched))} of "
+                            f"{len(reference)} sampled entries)"
+                        )
+                if layout_errors:
+                    raise ValueError("; ".join(layout_errors))
+
+                print(
+                    f"  OK: {path} — tree={tree_name}, entries={tree.num_entries}, "
+                    f"tankcluster_branch={tank_branch}, required_branches="
+                    f"{len(requested)}"
+                )
+        except Exception as error:
+            failures.append(f"{path}: {error}")
+            print(f"  FAILED: {path} — {error}")
+
+    if failures:
+        raise ValueError(
+            "ROOT input preflight failed for "
+            f"{len(failures)} of {len(paths)} files:\n  - "
+            + "\n  - ".join(failures)
+        )
+
+
 def iterate_ring_images(
     paths: List[Path],
     tree_name: str,
@@ -625,55 +817,47 @@ def iterate_ring_images(
         if ring_event_feature_names is None
         else list(ring_event_feature_names)
     )
+    _preflight_ring_input_files(
+        paths,
+        tree_name,
+        selection_mode,
+        hitpe_branch,
+        hitid_branch,
+        tankcluster_branch,
+        tankcluster_id_branch,
+        include_truth,
+        include_fv_truth,
+        include_numu_truth,
+        include_ring_event_features,
+        scalar_feature_names,
+        tankcluster_only,
+        hittime_branch,
+        tankcluster_time_branch,
+    )
     chain_entry_offset = 0
     for path in paths:
         with uproot.open(path) as root_file:
-            if tree_name not in root_file:
-                raise ValueError(f"Tree {tree_name!r} was not found in {path}")
             tree = root_file[tree_name]
-            available = set(tree.keys())
-            tank_branch = resolve_tankcluster_branch(tree, tankcluster_branch)
-            requested = [tank_branch, tankcluster_id_branch, *VERTEX_BRANCHES]
-            if not tankcluster_only:
-                requested[0:0] = [hitpe_branch, hitid_branch]
-            include_time_channels = bool(hittime_branch or tankcluster_time_branch)
-            if include_time_channels:
-                if not tankcluster_time_branch:
-                    raise ValueError(
-                        "A tank-cluster time branch is required for time channels"
-                    )
-                requested.append(tankcluster_time_branch)
-                if not tankcluster_only:
-                    if not hittime_branch:
-                        raise ValueError(
-                            "A full-event time branch is required for time channels"
-                        )
-                    requested.append(hittime_branch)
-            if selection_mode == "nu_mu_cc":
-                requested.extend(NU_MU_CC_CUT_BRANCHES)
-            elif selection_mode == "pion_id":
-                requested.extend(PION_ID_CUT_BRANCHES)
-            elif selection_mode == "fit_individual_pmt":
-                requested.extend(FIT_INDIVIDUAL_PMT_CUT_BRANCHES)
-            elif selection_mode == "legacy_bdt":
-                requested.extend(BDT_CUT_BRANCHES)
-            if include_truth:
-                requested.extend(TRUTH_BRANCHES)
-            if include_fv_truth:
-                requested.append(TRUE_FV_BRANCH)
-            if include_numu_truth:
-                requested.append(TRUE_NUMU_BRANCH)
-            if include_ring_event_features:
-                requested.extend(scalar_feature_names)
-                requested.extend(MRD_TRACK_START_BRANCHES)
-                requested.extend(MRD_TRACK_PROPERTY_BRANCHES)
-            missing = [name for name in requested if name not in available]
-            if missing:
-                raise ValueError(f"{path} is missing branches: {', '.join(missing)}")
+            tank_branch, requested, _, _ = _ring_input_requirements(
+                tree,
+                selection_mode,
+                hitpe_branch,
+                hitid_branch,
+                tankcluster_branch,
+                tankcluster_id_branch,
+                include_truth,
+                include_fv_truth,
+                include_numu_truth,
+                include_ring_event_features,
+                scalar_feature_names,
+                tankcluster_only,
+                hittime_branch,
+                tankcluster_time_branch,
+            )
 
             entry_offset = 0
             for arrays in tree.iterate(
-                list(dict.fromkeys(requested)), step_size=chunk_size, library="ak"
+                requested, step_size=chunk_size, library="ak"
             ):
                 n_entries = len(arrays)
                 entry_numbers = np.arange(

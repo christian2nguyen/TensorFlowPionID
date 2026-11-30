@@ -296,6 +296,12 @@ truth target.
 Model C reads the following branches. Training-only truth branches are not
 requested when applying a saved model to detector data.
 
+Before constructing any image chunks, the loader preflights every ROOT path in
+the input list. It prints the full filename, verifies the requested tree and all
+required branches, checks that PE/ID/time and required MRD inputs are per-event
+vectors, and samples their aligned lengths. If any files fail, one exception
+lists every failing filename and its specific missing-branch or layout problem.
+
 | Purpose | Branches | Expected layout |
 | --- | --- | --- |
 | Full-event PMT image | `hitPE`, `hitDetID` | Aligned per-event vectors |
