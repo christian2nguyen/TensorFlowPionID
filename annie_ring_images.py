@@ -199,6 +199,8 @@ def _accumulate_channel(
     time_vectors=None,
     time_weighted_sums: Optional[np.ndarray] = None,
     time_weights: Optional[np.ndarray] = None,
+    raw_pe_minimum_exclusive: Optional[float] = None,
+    raw_pe_maximum_exclusive: Optional[float] = None,
 ) -> np.ndarray:
     pe_counts = _numpy(ak.num(pe_vectors, axis=1), np.int64)
     id_counts = _numpy(ak.num(id_vectors, axis=1), np.int64)
@@ -251,6 +253,10 @@ def _accumulate_channel(
         & np.isfinite(relative).all(axis=1)
         & (distance > 0.0)
     )
+    if raw_pe_minimum_exclusive is not None:
+        valid &= raw_pe > raw_pe_minimum_exclusive
+    if raw_pe_maximum_exclusive is not None:
+        valid &= raw_pe < raw_pe_maximum_exclusive
     if maximum_pe is not None:
         valid &= raw_pe < maximum_pe
         if response is None or getattr(response, "payload_format", "") != (
@@ -349,6 +355,10 @@ def build_ring_images(
     include_absolute_pe_channels: bool = True,
     hittime_branch: Optional[str] = None,
     tankcluster_time_branch: Optional[str] = None,
+    hitpe_minimum_exclusive: Optional[float] = None,
+    hitpe_maximum_exclusive: Optional[float] = None,
+    tankcluster_pe_minimum_exclusive: Optional[float] = None,
+    tankcluster_pe_maximum_exclusive: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     vertices = np.column_stack([_numpy(arrays[name]) for name in VERTEX_BRANCHES])
     channel_count = 1 if tankcluster_only else 2
@@ -379,6 +389,8 @@ def build_ring_images(
             time_vectors=arrays[hittime_branch] if include_time_channels else None,
             time_weighted_sums=time_weighted_sums,
             time_weights=time_weights,
+            raw_pe_minimum_exclusive=hitpe_minimum_exclusive,
+            raw_pe_maximum_exclusive=hitpe_maximum_exclusive,
         )
         tank_output_channel = 1
     tank_aligned = _accumulate_channel(
@@ -397,6 +409,8 @@ def build_ring_images(
         ),
         time_weighted_sums=time_weighted_sums,
         time_weights=time_weights,
+        raw_pe_minimum_exclusive=tankcluster_pe_minimum_exclusive,
+        raw_pe_maximum_exclusive=tankcluster_pe_maximum_exclusive,
     )
     valid = full_aligned & tank_aligned & np.isfinite(vertices).all(axis=1)
     images = _finalize_pe_channels(
@@ -427,6 +441,8 @@ def _accumulate_unfolded_channel(
     time_vectors=None,
     time_weighted_sums: Optional[np.ndarray] = None,
     time_weights: Optional[np.ndarray] = None,
+    raw_pe_minimum_exclusive: Optional[float] = None,
+    raw_pe_maximum_exclusive: Optional[float] = None,
 ) -> np.ndarray:
     pe_counts = _numpy(ak.num(pe_vectors, axis=1), np.int64)
     id_counts = _numpy(ak.num(id_vectors, axis=1), np.int64)
@@ -476,6 +492,10 @@ def _accumulate_unfolded_channel(
         & (hit_y >= 0)
         & (hit_x >= 0)
     )
+    if raw_pe_minimum_exclusive is not None:
+        valid &= raw_pe > raw_pe_minimum_exclusive
+    if raw_pe_maximum_exclusive is not None:
+        valid &= raw_pe < raw_pe_maximum_exclusive
     if maximum_pe is not None:
         valid &= raw_pe < maximum_pe
         if response is None or getattr(response, "payload_format", "") != (
@@ -526,6 +546,10 @@ def build_unfolded_detector_images(
     include_absolute_pe_channels: bool = True,
     hittime_branch: Optional[str] = None,
     tankcluster_time_branch: Optional[str] = None,
+    hitpe_minimum_exclusive: Optional[float] = None,
+    hitpe_maximum_exclusive: Optional[float] = None,
+    tankcluster_pe_minimum_exclusive: Optional[float] = None,
+    tankcluster_pe_maximum_exclusive: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Build annotation-free PE rasters matching the C++ unfolded detector layout."""
     channel_count = 1 if tankcluster_only else 2
@@ -558,6 +582,8 @@ def build_unfolded_detector_images(
             time_vectors=arrays[hittime_branch] if include_time_channels else None,
             time_weighted_sums=time_weighted_sums,
             time_weights=time_weights,
+            raw_pe_minimum_exclusive=hitpe_minimum_exclusive,
+            raw_pe_maximum_exclusive=hitpe_maximum_exclusive,
         )
         tank_output_channel = 1
     tank_aligned = _accumulate_unfolded_channel(
@@ -577,6 +603,8 @@ def build_unfolded_detector_images(
         ),
         time_weighted_sums=time_weighted_sums,
         time_weights=time_weights,
+        raw_pe_minimum_exclusive=tankcluster_pe_minimum_exclusive,
+        raw_pe_maximum_exclusive=tankcluster_pe_maximum_exclusive,
     )
     return (
         _finalize_pe_channels(
@@ -807,6 +835,10 @@ def iterate_ring_images(
     include_absolute_pe_channels: bool = True,
     hittime_branch: Optional[str] = None,
     tankcluster_time_branch: Optional[str] = None,
+    hitpe_minimum_exclusive: Optional[float] = None,
+    hitpe_maximum_exclusive: Optional[float] = None,
+    tankcluster_pe_minimum_exclusive: Optional[float] = None,
+    tankcluster_pe_maximum_exclusive: Optional[float] = None,
 ) -> Iterator[Dict[str, object]]:
     if isinstance(event_selection, bool):
         selection_mode = "fit_individual_pmt" if event_selection else "none"
@@ -888,6 +920,14 @@ def iterate_ring_images(
                     include_absolute_pe_channels=include_absolute_pe_channels,
                     hittime_branch=hittime_branch,
                     tankcluster_time_branch=tankcluster_time_branch,
+                    hitpe_minimum_exclusive=hitpe_minimum_exclusive,
+                    hitpe_maximum_exclusive=hitpe_maximum_exclusive,
+                    tankcluster_pe_minimum_exclusive=(
+                        tankcluster_pe_minimum_exclusive
+                    ),
+                    tankcluster_pe_maximum_exclusive=(
+                        tankcluster_pe_maximum_exclusive
+                    ),
                 )
                 detector_images, detector_aligned = build_unfolded_detector_images(
                     arrays,
@@ -905,6 +945,14 @@ def iterate_ring_images(
                     include_absolute_pe_channels=include_absolute_pe_channels,
                     hittime_branch=hittime_branch,
                     tankcluster_time_branch=tankcluster_time_branch,
+                    hitpe_minimum_exclusive=hitpe_minimum_exclusive,
+                    hitpe_maximum_exclusive=hitpe_maximum_exclusive,
+                    tankcluster_pe_minimum_exclusive=(
+                        tankcluster_pe_minimum_exclusive
+                    ),
+                    tankcluster_pe_maximum_exclusive=(
+                        tankcluster_pe_maximum_exclusive
+                    ),
                 )
                 aligned &= detector_aligned
                 selected = aligned.copy()

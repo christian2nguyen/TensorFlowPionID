@@ -257,6 +257,14 @@ def main() -> None:
                 if metadata.get("include_time_channels", False)
                 else None
             ),
+            hitpe_minimum_exclusive=metadata.get("hitpe_minimum_exclusive"),
+            hitpe_maximum_exclusive=metadata.get("hitpe_maximum_exclusive"),
+            tankcluster_pe_minimum_exclusive=metadata.get(
+                "tankcluster_pe_minimum_exclusive"
+            ),
+            tankcluster_pe_maximum_exclusive=metadata.get(
+                "tankcluster_pe_maximum_exclusive"
+            ),
         ):
             n_mrd_tracks_truncated += int(chunk["n_mrd_tracks_truncated"])
             images = chunk["images"]

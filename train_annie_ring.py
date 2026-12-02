@@ -148,6 +148,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--hitid-branch", default="hitDetID")
     parser.add_argument("--tankcluster-branch")
     parser.add_argument("--tankcluster-id-branch", default="hitDetID_tankcluster")
+    parser.add_argument(
+        "--hitpe-min-exclusive",
+        type=float,
+        default=8.0,
+        help="keep full-event hits only when hitPE is strictly above this value",
+    )
+    parser.add_argument(
+        "--hitpe-max-exclusive",
+        type=float,
+        default=50.0,
+        help="keep full-event hits only when hitPE is strictly below this value",
+    )
+    parser.add_argument(
+        "--tankcluster-pe-max-exclusive",
+        type=float,
+        default=25.0,
+        help=(
+            "keep tank-cluster hits only when hitPE_tankcluster is strictly "
+            "below this value"
+        ),
+    )
     parser.add_argument("--image-height", type=int, default=DEFAULT_HEIGHT)
     parser.add_argument("--image-width", type=int, default=DEFAULT_WIDTH)
     parser.add_argument("--detector-height", type=int, default=DEFAULT_DETECTOR_HEIGHT)
@@ -355,7 +376,12 @@ def load_data(
             include_numu_truth=False,
             ring_event_feature_names=PION_EVENT_FEATURE_NAMES,
             include_normalized_pe_channels=True,
-            include_absolute_pe_channels=False,
+            include_absolute_pe_channels=True,
+            hitpe_minimum_exclusive=args.hitpe_min_exclusive,
+            hitpe_maximum_exclusive=args.hitpe_max_exclusive,
+            tankcluster_pe_maximum_exclusive=(
+                args.tankcluster_pe_max_exclusive
+            ),
         ):
             image_chunks.append(
                 chunk["images"].astype(np.float16, copy=False)
@@ -949,10 +975,10 @@ def build_model(
     mrd_track_properties_train: np.ndarray,
     mrd_track_mask_train: np.ndarray,
 ) -> tf.keras.Model:
-    if angular_shape[-1] != 2 or detector_shape[-1] != 2:
+    if angular_shape[-1] != 4 or detector_shape[-1] != 4:
         raise ValueError(
-            "Pion image inputs require only event-normalized full-event and "
-            "tank-cluster PE channels"
+            "Pion image inputs require absolute log-PE and event-normalized "
+            "full-event/tank-cluster PE channels"
         )
     if PION_EVENT_FEATURE_NAMES != ["numMRDTracks"]:
         raise ValueError("Pion scalar input must contain only numMRDTracks")
@@ -1890,20 +1916,22 @@ def plot_score_band_confusion_matrix(
     return path.name
 
 
-def _detector_channel_occupancy(
+def _detector_channel_observables(
     detector_images: np.ndarray,
     channel: int,
     batch_size: int = 512,
-) -> np.ndarray:
-    """Count occupied bins in one normalized detector-image channel."""
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Recover total PE and occupied bins from one absolute log1p channel."""
+    totals = np.zeros(len(detector_images), dtype=np.float64)
     occupied = np.zeros(len(detector_images), dtype=np.float64)
     for start in range(0, len(detector_images), batch_size):
         stop = min(start + batch_size, len(detector_images))
-        values = detector_images[start:stop, :, :, channel].astype(
-            np.float32, copy=False
+        linear_pe = np.expm1(
+            detector_images[start:stop, :, :, channel].astype(np.float32)
         )
-        occupied[start:stop] = np.count_nonzero(values > 0.0, axis=(1, 2))
-    return occupied
+        totals[start:stop] = np.sum(linear_pe, axis=(1, 2), dtype=np.float64)
+        occupied[start:stop] = np.count_nonzero(linear_pe > 0.0, axis=(1, 2))
+    return totals, occupied
 
 
 def _quantile_edges(values: np.ndarray, mask: np.ndarray, bins: int = 8) -> np.ndarray:
@@ -2153,7 +2181,9 @@ def plot_ambiguity_diagnostics(
     ) > 0
     neutral = truth_pion_counts_test[:, 2] > 0
     multiplicity = np.sum(truth_pion_counts_test, axis=1).astype(np.int64)
-    tank_occupied_bins = _detector_channel_occupancy(detector_images_test, 1)
+    tank_total_pe, tank_occupied_bins = _detector_channel_observables(
+        detector_images_test, 1
+    )
 
     variable_specs = [
         (
@@ -2169,6 +2199,13 @@ def plot_ambiguity_diagnostics(
             "Truth leading π–μ opening angle [degrees]",
             truth_muon_pion_angles,
             y_test == 1,
+        ),
+        (
+            "tankcluster_total_pe",
+            "Tank-cluster charge",
+            "Tank-cluster total PE reconstructed from absolute image",
+            tank_total_pe,
+            np.ones(len(y_test), dtype=bool),
         ),
         (
             "tankcluster_occupied_detector_bins",
@@ -2240,6 +2277,7 @@ def plot_ambiguity_diagnostics(
                 "truth_leading_pion_pdg",
                 "truth_leading_pion_kinetic_energy_GeV",
                 "truth_leading_pion_muon_opening_angle_deg",
+                "tankcluster_total_pe",
                 "tankcluster_occupied_detector_bins",
             ]
         )
@@ -2256,6 +2294,7 @@ def plot_ambiguity_diagnostics(
                     float(truth_leading_pion_pdg[event_index]),
                     float(truth_pion_kinetic_energy[event_index]),
                     float(truth_muon_pion_angles[event_index]),
+                    float(tank_total_pe[event_index]),
                     int(tank_occupied_bins[event_index]),
                 ]
             )
@@ -2750,14 +2789,14 @@ def plot_misclassified_event_pdf(
                 aspect="auto",
                 cmap="magma",
             )
-            axes[0].set_title("Angular full hitPE / total event PE")
+            axes[0].set_title("Angular full hitPE (log1p absolute PE)")
             axes[1].imshow(
                 detector_images_test[event_index][:, :, 0],
                 origin="lower",
                 aspect="equal",
                 cmap="magma",
             )
-            axes[1].set_title("Unfolded full hitPE / total event PE")
+            axes[1].set_title("Unfolded full hitPE (log1p absolute PE)")
             fig.suptitle(annotation, fontsize=10)
             fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.88))
             pdf.savefig(fig)
@@ -2862,8 +2901,8 @@ def plot_pion_example_pages(
         metadata={
             "Title": "ANNIE held-out truth-pion examples",
             "Subject": (
-                "Readable event information plus normalized PMT charge and "
-                "Grad-CAM maps"
+                "Readable event information plus absolute/normalized PMT "
+                "charge and Grad-CAM maps"
             ),
         },
     ) as pdf:
@@ -2895,58 +2934,82 @@ def plot_pion_example_pages(
                 example_number += 1
                 angular = angular_batch[row_index][:, 1:-1, :]
                 detector = detector_batch[row_index]
-                fig = plt.figure(figsize=(14, 10.5))
+                fig = plt.figure(figsize=(18, 12))
                 grid = fig.add_gridspec(
                     3,
-                    3,
+                    5,
                     height_ratios=(1.25, 3.2, 3.2),
                     left=0.035,
                     right=0.985,
                     bottom=0.055,
                     top=0.925,
                     hspace=0.30,
-                    wspace=0.25,
+                    wspace=0.24,
                 )
                 info_axis = fig.add_subplot(grid[0, :])
                 info_axis.axis("off")
                 angular_axes = [
-                    fig.add_subplot(grid[1, column]) for column in range(3)
+                    fig.add_subplot(grid[1, column]) for column in range(5)
                 ]
                 detector_axes = [
-                    fig.add_subplot(grid[2, column]) for column in range(3)
+                    fig.add_subplot(grid[2, column]) for column in range(5)
                 ]
 
                 angular_axes[0].imshow(
                     angular[:, :, 0], origin="lower", aspect="auto", cmap="magma"
                 )
                 angular_axes[0].set_title(
-                    "Angular full hitPE / total event PE", fontsize=9
+                    "Angular full hitPE\n(log1p absolute PE)", fontsize=9
                 )
                 angular_axes[1].imshow(
                     angular[:, :, 1], origin="lower", aspect="auto", cmap="magma"
                 )
                 angular_axes[1].set_title(
-                    "Angular tank-cluster hitPE / total tank PE", fontsize=9
+                    "Angular tank-cluster hitPE\n(log1p absolute PE)", fontsize=9
+                )
+                angular_axes[2].imshow(
+                    angular[:, :, 2], origin="lower", aspect="auto", cmap="magma"
+                )
+                angular_axes[2].set_title(
+                    "Angular full hitPE\n/ total event PE", fontsize=9
+                )
+                angular_axes[3].imshow(
+                    angular[:, :, 3], origin="lower", aspect="auto", cmap="magma"
+                )
+                angular_axes[3].set_title(
+                    "Angular tank-cluster hitPE\n/ total tank PE", fontsize=9
                 )
 
                 detector_axes[0].imshow(
                     detector[:, :, 0], origin="lower", aspect="equal", cmap="magma"
                 )
                 detector_axes[0].set_title(
-                    "Unfolded full hitPE / total event PE", fontsize=9
+                    "Unfolded full hitPE\n(log1p absolute PE)", fontsize=9
                 )
                 detector_axes[1].imshow(
                     detector[:, :, 1], origin="lower", aspect="equal", cmap="magma"
                 )
                 detector_axes[1].set_title(
-                    "Unfolded tank-cluster hitPE / total tank PE", fontsize=9
+                    "Unfolded tank-cluster hitPE\n(log1p absolute PE)", fontsize=9
+                )
+                detector_axes[2].imshow(
+                    detector[:, :, 2], origin="lower", aspect="equal", cmap="magma"
+                )
+                detector_axes[2].set_title(
+                    "Unfolded full hitPE\n/ total event PE", fontsize=9
+                )
+                detector_axes[3].imshow(
+                    detector[:, :, 3], origin="lower", aspect="equal", cmap="magma"
+                )
+                detector_axes[3].set_title(
+                    "Unfolded tank-cluster hitPE\n/ total tank PE", fontsize=9
                 )
 
                 angular_heat = angular_heatmaps[row_index][:, 1:-1]
-                angular_axes[2].imshow(
+                angular_axes[4].imshow(
                     angular[:, :, 0], origin="lower", aspect="auto", cmap="gray"
                 )
-                angular_axes[2].imshow(
+                angular_axes[4].imshow(
                     angular_heat,
                     origin="lower",
                     aspect="auto",
@@ -2955,14 +3018,14 @@ def plot_pion_example_pages(
                     vmin=0.0,
                     vmax=1.0,
                 )
-                angular_axes[2].set_title(
+                angular_axes[4].set_title(
                     "Angular Grad-CAM\n(red = strongest influence)", fontsize=9
                 )
 
-                detector_axes[2].imshow(
+                detector_axes[4].imshow(
                     detector[:, :, 0], origin="lower", aspect="equal", cmap="gray"
                 )
-                detector_axes[2].imshow(
+                detector_axes[4].imshow(
                     detector_heatmaps[row_index],
                     origin="lower",
                     aspect="equal",
@@ -2971,7 +3034,7 @@ def plot_pion_example_pages(
                     vmin=0.0,
                     vmax=1.0,
                 )
-                detector_axes[2].set_title(
+                detector_axes[4].set_title(
                     "Unfolded Grad-CAM\n(red = strongest influence)", fontsize=9
                 )
 
@@ -3557,6 +3620,14 @@ def write_training_summary(output: Path, summary: Dict[str, object]) -> Tuple[st
         f"Output: pion_score only",
         f"Selection: {summary['event_selection_expression']}",
         f"PMT response: {summary['training_pmt_response']}",
+        (
+            "Full-event image-hit cut: "
+            f"{summary['per_hit_pe_selection']['full_event']}"
+        ),
+        (
+            "Tank-cluster image-hit cut: "
+            f"{summary['per_hit_pe_selection']['tank_cluster']}"
+        ),
         "",
         "Input files",
         "-----------",
@@ -3666,6 +3737,19 @@ def main() -> None:
         raise ValueError("The PMT image must be at least 4 x 8 bins")
     if args.detector_height < 24 or args.detector_width < 16:
         raise ValueError("The unfolded detector image must be at least 24 x 16 bins")
+    if not np.isfinite(args.hitpe_min_exclusive):
+        raise ValueError("--hitpe-min-exclusive must be finite")
+    if not np.isfinite(args.hitpe_max_exclusive):
+        raise ValueError("--hitpe-max-exclusive must be finite")
+    if args.hitpe_min_exclusive >= args.hitpe_max_exclusive:
+        raise ValueError(
+            "--hitpe-min-exclusive must be smaller than --hitpe-max-exclusive"
+        )
+    if (
+        not np.isfinite(args.tankcluster_pe_max_exclusive)
+        or args.tankcluster_pe_max_exclusive <= 0.0
+    ):
+        raise ValueError("--tankcluster-pe-max-exclusive must be finite and positive")
     random.seed(args.seed)
     np.random.seed(args.seed)
     tf.random.set_seed(args.seed)
@@ -3897,9 +3981,21 @@ def main() -> None:
         "training_pmt_response": training_pmt_response,
         "image_branches": [args.hitpe_branch, tank_branch],
         "image_channels": [
+            f"log1p_{args.hitpe_branch}",
+            f"log1p_{tank_branch}",
             f"{args.hitpe_branch}_over_total_event_pe",
             f"{tank_branch}_over_total_tankcluster_pe",
         ],
+        "per_hit_pe_selection": {
+            "applied_to": "original_ROOT_branch_values_before_PMT_response",
+            "full_event": (
+                f"{args.hitpe_min_exclusive} < {args.hitpe_branch} < "
+                f"{args.hitpe_max_exclusive}"
+            ),
+            "tank_cluster": (
+                f"0 <= {tank_branch} < {args.tankcluster_pe_max_exclusive}"
+            ),
+        },
         "scalar_features": PION_EVENT_FEATURE_NAMES,
         "mrd_track_start_branches": MRD_TRACK_START_BRANCHES,
         "mrd_track_property_branches": MRD_TRACK_PROPERTY_BRANCHES,
@@ -3972,7 +4068,7 @@ def main() -> None:
     )
     metadata = {
         "model_type": "annie_pion_ring_cnn",
-        "model_variant": "pion_only_event_normalized_pe_images_plus_mrd",
+        "model_variant": "pion_only_absolute_and_normalized_pe_images_plus_mrd",
         "tensorflow_version": tf.__version__,
         "training_sources": training_sources,
         "training_source_groups": response_info["groups"],
@@ -4000,8 +4096,15 @@ def main() -> None:
         "pmt_response_mapped_pmt_count": metadata_response.mapped_pmt_count,
         "hitpe_branch": args.hitpe_branch,
         "hitid_branch": args.hitid_branch,
+        "hitpe_minimum_exclusive": args.hitpe_min_exclusive,
+        "hitpe_maximum_exclusive": args.hitpe_max_exclusive,
         "tankcluster_branch": tank_branch,
         "tankcluster_id_branch": args.tankcluster_id_branch,
+        "tankcluster_pe_minimum_exclusive": None,
+        "tankcluster_pe_maximum_exclusive": (
+            args.tankcluster_pe_max_exclusive
+        ),
+        "per_hit_pe_selection_applied_before_pmt_response": True,
         "image_height": args.image_height,
         "image_width": args.image_width,
         "detector_height": args.detector_height,
@@ -4010,13 +4113,17 @@ def main() -> None:
         "training_data_feeding": "indexed_batches_without_split_copies",
         "batch_size": args.batch_size,
         "root_chunk_size": args.chunk_size,
-        "image_channel_source": "full_event_and_tankcluster_normalized_pe_only",
-        "image_channel_count": 2,
-        "include_absolute_pe_channels": False,
+        "image_channel_source": (
+            "full_event_and_tankcluster_absolute_and_normalized_pe"
+        ),
+        "image_channel_count": 4,
+        "include_absolute_pe_channels": True,
         "include_normalized_pe_channels": True,
         "include_time_channels": False,
         "head_image_channels": {
             "pion_score": [
+                f"log1p_{args.hitpe_branch}",
+                f"log1p_{tank_branch}",
                 f"{args.hitpe_branch}_over_total_event_pe",
                 f"{tank_branch}_over_total_tankcluster_pe",
             ],
@@ -4025,6 +4132,24 @@ def main() -> None:
             "pion_score": ["numMRDTracks"],
         },
         "channels": [
+            (
+                "log1p_mixed_raw_and_tuned_hitPE"
+                if training_pmt_response == "mixed"
+                else (
+                    "log1p_tuned_hitPE"
+                    if training_pmt_response == "tuned"
+                    else "log1p_hitPE"
+                )
+            ),
+            (
+                "log1p_mixed_raw_and_tuned_hitPE_tankcluster"
+                if training_pmt_response == "mixed"
+                else (
+                    "log1p_tuned_hitPE_tankcluster"
+                    if training_pmt_response == "tuned"
+                    else "log1p_hitPE_tankcluster"
+                )
+            ),
             "hitPE_over_total_event_PE",
             "hitPE_tankcluster_over_total_tankcluster_PE",
         ],

@@ -206,10 +206,10 @@ information:
 4. A second image unfolds the physical detector into bottom endcap, barrel, and
    top endcap regions, following the geometry in
    `Draw_ANNIE_Single_Event_Detector_Image.cpp`.
-5. Full-event and tank-cluster charge form two channels in both views:
-   `hitPE / total event PE` and
-   `tank-cluster hitPE / total tank-cluster PE`. Absolute charge and hit time
-   are not supplied to the pion model.
+5. Full-event and tank-cluster charge form four channels in both views:
+   absolute `log1p(PE)` for each charge source plus `hitPE / total event PE`
+   and `tank-cluster hitPE / total tank-cluster PE`. Hit time is not supplied
+   to the pion model.
 6. Two convolutional towers combine the ring-centered and detector-layout
    information with the MRD inputs before making one event-level `pion_score`.
 
@@ -361,10 +361,11 @@ Reducing `--batch-size` lowers TensorFlow activation memory, while reducing
 the selected events. A CUDA `cuInit` error followed by CPU training is normally
 informational on a node without a usable GPU; a final bare `Killed` message is
 the sign that the operating system terminated the process for memory use.
-The pion model stores only two normalized image channels, reducing image-array
-RAM to roughly one third of the previous six-channel charge/time version.
-Start with `--batch-size 32` and `--chunk-size "25 MB"` on the CPU worker, then
-reduce the batch size to 16 if the process is still killed.
+The pion model stores four image channels: two absolute-charge and two
+normalized-charge channels. This uses twice the image-array RAM of the
+normalized-only trial, but only two thirds of the earlier six-channel
+charge/time version. Start with `--batch-size 32` and `--chunk-size "25 MB"` on
+the CPU worker, then reduce the batch size to 16 if the process is still killed.
 
 ### Pion-only prediction
 
@@ -554,12 +555,11 @@ in validation or testing, producing overly optimistic metrics. Use independent
 event samples in the two lists.
 
 This command is **Model C**, a hybrid pion-only classifier. `pion_score` uses
-only event-normalized versions of the full-event `hitPE` channel and the
-`hitPE_tankcluster` (or `hitPE_tankclusters`) channel in the angular and
-unfolded image views. Each PMT/bin value is divided by the corresponding
-event-level full-event or tank-cluster PE total. Absolute PE and hit-time
-channels are deliberately excluded, so the image towers focus on spatial ring
-topology rather than total light or timing. The
+absolute `log1p(PE)` and event-normalized versions of the full-event `hitPE`
+channel and the `hitPE_tankcluster` (or `hitPE_tankclusters`) channel in the
+angular and unfolded image views. The absolute channels retain total-light
+information, while the normalized channels emphasize spatial ring topology.
+Hit-time channels remain excluded. The
 scalar tensor contains only `numMRDTracks`. A second input preserves up to four
 exact start positions
 from `MRDTrackStartX`, `MRDTrackStartY`, and `MRDTrackStartZ`. A third input
@@ -577,7 +577,7 @@ through `numMRDTracks`, and the truncated-event count is saved in the model JSON
 metadata. `clusterChargeBalance_tankcluster_pmt_filtered` is neither a model
 input nor an event-selection cut.
 
-The MRD representation and both normalized image channels feed the one pion head.
+The MRD representation and all four charge-image channels feed the one pion head.
 `pion_score` is supervised only by the pion truth label. The only decision
 option is `--pion-threshold` (also accepted as `--threshold`). Scoring CSVs and
 the exported SavedModel contain only `pion_score`.
@@ -605,8 +605,8 @@ provides a threshold-independent check of probability calibration.
 The ambiguity diagnostics define `0.20 <= pion_score <= 0.80` as the uncertain
 region and write one multipage PDF. Its pages compare charged-only, pi0-only,
 mixed-pion, and no-pion score distributions; pion multiplicity; leading-pion
-kinetic energy; muon-pion opening angle; occupied normalized tank-cluster image
-bins; and the joint kinetic-energy/opening-angle plane. The
+kinetic energy; muon-pion opening angle; tank-cluster total PE; occupied
+tank-cluster image bins; and the joint kinetic-energy/opening-angle plane. The
 companion binned CSV records the statistics behind each curve, while the event
 CSV identifies the exact source file, tree entry, and leading-pion PDG for
 every uncertain event.
@@ -614,9 +614,9 @@ every uncertain event.
 One multipage PDF contains up to 20 unique held-out truth-pion events for visual
 validation. It samples charged pions, the highest-scoring pions, events nearest
 the configured decision threshold, the lowest-scoring pions, and additional
-events when necessary to reach 20. Each event gets its own page with all four
-normalized PE image views, both Grad-CAM views, and a dedicated information
-box. The box
+events when necessary to reach 20. Each event gets its own page with four
+absolute-PE image views, four matching normalized-PE image views, both Grad-CAM
+views, and a dedicated information box. The box
 keeps the filename, entry, score, truth counts, opening angle, kinetic energies,
 MRD multiplicity, and every retained MRD track readable without clipping. If
 the test set contains fewer than 20 truth-pion events, all available events are
@@ -633,8 +633,14 @@ sel_CCInclusive_reco
 
 Use `--no-event-cuts` to disable this selection. The older spelling
 `--no-bdt-cuts` remains available as an alias. Image construction also follows
-the calibration feature ranges: full-event PE must be finite and non-negative,
-while tank-cluster PE must be finite and in the half-open range `[0, 350)` PE.
+the requested per-hit PE ranges: full-event hits must satisfy
+`8 < hitPE < 50`, while tank-cluster hits must satisfy
+`0 <= hitPE_tankcluster < 25`. These strict cuts are applied to the original
+ROOT branch values before any optional PMT-response tune. The surviving hits
+fill both the absolute and event-normalized image channels. The defaults can be
+changed with `--hitpe-min-exclusive`, `--hitpe-max-exclusive`, and
+`--tankcluster-pe-max-exclusive`; the saved model metadata makes inference
+replay the exact training values.
 Misaligned PMT charge/ID vectors, non-finite model inputs, and inconsistent MRD
 track-vector lengths are rejected as input-quality requirements; they are not
 additional physics selection cuts.
@@ -644,10 +650,10 @@ precision-recall curves, score distributions, efficiency/background rejection
 versus threshold, a confusion matrix, a probability-calibration curve, training
 history plots, the most confident misclassified events, Grad-CAM examples for
 the pion image towers, and the multipage pion-example PDF. Each event page shows
-the normalized full-event and tank-cluster PE channels in both angular and
-unfolded views, plus angular and unfolded Grad-CAM heatmaps. These pion-head
-maps measure the combined influence of both normalized charge channels and are
-overlaid on normalized full-event `hitPE` for detector-coordinate context. The annotation also reports
+the absolute and normalized full-event/tank-cluster PE channels in both angular
+and unfolded views, plus angular and unfolded Grad-CAM heatmaps. These
+pion-head maps measure the combined influence of all four charge channels and
+are overlaid on absolute full-event `hitPE` for detector-coordinate context. The annotation also reports
 the leading-pion PDG and truth opening angle in degrees between the muon and
 leading pion. When present, `truth_leading_pion_pdg`,
 `truth_leading_pion_kinetic_energy_GeV`, and
@@ -697,10 +703,10 @@ energies are also diagnostic-only. None of these truth quantities are image
 channels or model inputs.
 
 The angular map uses 16 × 32 bins by default and duplicates the periodic
-azimuth edge before convolution. PE is accumulated per angular bin and divided
-by that event's corresponding full-event or tank-cluster PE total. Events with
-misaligned PE and detector-ID vectors are rejected and counted in the model
-metadata.
+azimuth edge before convolution. PE is accumulated per angular bin; one copy is
+transformed with `log(1 + PE)` and the other is divided by that event's
+corresponding full-event or tank-cluster PE total. Events with misaligned PE
+and detector-ID vectors are rejected and counted in the model metadata.
 
 Bad PMTs are masked before either image channel is filled. The default
 `--pmt-mask bdt` reproduces the historical BDT policy: known shutoff PMTs are
